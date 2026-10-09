@@ -14,6 +14,7 @@
 #include "../transitions/TransitionEngine.h"
 #include "../transitions/TransitionPlayerExt.h"
 #include "../transitions/TransitionPlayback.h"
+#include "../transitions/TransitionPreview.h"
 #include "../transitions/TransitionEventSummary.h"
 #include "../transitions/TransitionTransportTrace.h"
 
@@ -53,6 +54,7 @@
 #include <QMouseEvent>
 #include <QKeyEvent>
 #include <QPainter>
+#include <QPaintEvent>
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QSaveFile>
@@ -92,8 +94,6 @@ constexpr int kRulerHeight = 28;
 constexpr int kWaveformHeight = 92;
 constexpr int kActionHeight = 54;
 constexpr int kLaneHeight = 74;
-constexpr int kPreviewFrames = 256;
-constexpr std::size_t kPreviewRingFrames = 32768;
 
 QString roleText(Role role)
 {
@@ -143,6 +143,7 @@ bool editableTimelineControl(ControlId control)
     case ControlId::PerformancePad8:
     case ControlId::TempoRange:
     case ControlId::TonePlayEnable:
+    case ControlId::BeatSync:
     case ControlId::Count:
         return false;
     default:
@@ -174,9 +175,19 @@ bool initialUsesStems(const GvtInitialState& state)
            std::fabs(state.stemDrums - 1.0) > kUnityTolerance;
 }
 
+bool isEqControl(ControlId control)
+{
+    return control == ControlId::EqLow || control == ControlId::EqMid ||
+           control == ControlId::EqHigh;
+}
+
+// Pointer controls stop at unity gain; numeric fields keep the full DSP range.
 std::pair<double, double> controlRange(ControlId control)
 {
     switch (control) {
+    case ControlId::EqLow:
+    case ControlId::EqMid:
+    case ControlId::EqHigh: return {0.0, 0.5};
     case ControlId::Tempo: return {0.5, 1.5};
     case ControlId::FxBeats: return {0.25, 4.0};
     case ControlId::LoopAuto: return {0.03125, 64.0};
@@ -216,6 +227,40 @@ double defaultControlValue(ControlId control)
     default: return controlIsTrigger(control) ? 1.0 : 0.0;
     }
 }
+
+class EventValueSpinBox final : public QDoubleSpinBox {
+public:
+    using QDoubleSpinBox::QDoubleSpinBox;
+
+    void setControl(ControlId control)
+    {
+        eq_ = isEqControl(control);
+        const auto [minimum, maximum] = controlEditRange(control);
+        setRange(minimum, maximum);
+        setSingleStep(eq_ ? 0.01 : 1.0);
+    }
+
+protected:
+    void stepBy(int steps) override
+    {
+        if (eq_ && steps > 0) {
+            if (value() < 0.5)
+                setValue(std::min(0.5, value() + steps * singleStep()));
+            return;
+        }
+        QDoubleSpinBox::stepBy(steps);
+    }
+
+    StepEnabled stepEnabled() const override
+    {
+        auto enabled = QDoubleSpinBox::stepEnabled();
+        if (eq_ && value() >= 0.5) enabled &= ~StepUpEnabled;
+        return enabled;
+    }
+
+private:
+    bool eq_ = false;
+};
 
 QByteArray fileHash(const QString& path)
 {
@@ -418,6 +463,7 @@ void TransitionTimelineView::setTracks(TrackDataPtr outgoing,
 
 void TransitionTimelineView::setPixelsPerBeat(double value)
 {
+    waveformTiles_ = {};
     pixelsPerBeat_ = std::clamp(value, 8.0, 160.0);
     updateCanvasSize();
     update();
@@ -446,6 +492,7 @@ TransitionTimelineView::sourcePositionAt(Role role,
 
 void TransitionTimelineView::rebuildTransportTrace()
 {
+    waveformTiles_ = {};
     transportTrace_ = buildTransitionTransportTrace(
         document_->file(), outgoing_, incoming_, document_->effectiveEndBeat());
 }
@@ -453,13 +500,18 @@ void TransitionTimelineView::rebuildTransportTrace()
 std::vector<TransitionTimelineView::Lane> TransitionTimelineView::lanes() const
 {
     std::vector<Lane> result;
-    std::set<std::pair<int, int>> seen;
+    std::map<std::pair<int, int>, std::size_t> indices;
     for (const GvtEvent& event : document_->file().events) {
         if (!transitionEventIsExecutable(event)) continue;
         if (controlIsTrigger(event.control)) continue;
         const auto key = std::make_pair(static_cast<int>(event.role),
                                         static_cast<int>(event.control));
-        if (seen.insert(key).second) result.push_back({event.role, event.control});
+        const auto [entry, inserted] = indices.emplace(key, result.size());
+        if (inserted)
+            result.push_back({event.role, event.control, controlRange(event.control).second});
+        // Previously authored or explicitly typed boosts stay visible and editable.
+        if (isEqControl(event.control) && event.value > 0.5)
+            result[entry->second].maximum = 1.0;
     }
     std::stable_sort(result.begin(), result.end(), [](const Lane& a, const Lane& b) {
         if (a.role != b.role) return static_cast<int>(a.role) < static_cast<int>(b.role);
@@ -471,11 +523,17 @@ std::vector<TransitionTimelineView::Lane> TransitionTimelineView::lanes() const
 void TransitionTimelineView::updateCanvasSize()
 {
     const double end = std::max(32.0, document_->effectiveEndBeat() + 4.0);
-    const int h = kRulerHeight + 2 * kWaveformHeight + kActionHeight +
+    const int h = kRulerHeight + audioLaneCount() * kWaveformHeight + kActionHeight +
                   static_cast<int>(lanes().size()) * kLaneHeight;
     setMinimumSize(std::max(1100, kTimelineLeft +
                            static_cast<int>(std::ceil(end * pixelsPerBeat_)) + 40),
                    std::max(420, h));
+}
+
+int TransitionTimelineView::audioLaneCount() const
+{
+    const auto& tone = document_->file().tonePlay;
+    return tone && tone->enabled ? 3 : 2;
 }
 
 QRect TransitionTimelineView::waveformRect(int roleIndex) const
@@ -486,14 +544,14 @@ QRect TransitionTimelineView::waveformRect(int roleIndex) const
 
 QRect TransitionTimelineView::actionRect() const
 {
-    return QRect(kTimelineLeft, kRulerHeight + 2 * kWaveformHeight,
+    return QRect(kTimelineLeft, kRulerHeight + audioLaneCount() * kWaveformHeight,
                  width() - kTimelineLeft, kActionHeight);
 }
 
 QRect TransitionTimelineView::automationRect(int laneIndex) const
 {
     return QRect(kTimelineLeft,
-                 kRulerHeight + 2 * kWaveformHeight + kActionHeight +
+                 kRulerHeight + audioLaneCount() * kWaveformHeight + kActionHeight +
                      laneIndex * kLaneHeight,
                  width() - kTimelineLeft, kLaneHeight);
 }
@@ -517,27 +575,27 @@ double TransitionTimelineView::beatAtX(
     return beat;
 }
 
-double TransitionTimelineView::normalizedValue(ControlId control,
+double TransitionTimelineView::normalizedValue(const Lane& lane,
                                                 double value) const
 {
-    const auto [minimum, maximum] = controlRange(control);
-    return std::clamp((value - minimum) / (maximum - minimum), 0.0, 1.0);
+    const double minimum = controlRange(lane.control).first;
+    return std::clamp((value - minimum) / (lane.maximum - minimum), 0.0, 1.0);
 }
 
-double TransitionTimelineView::valueAtY(ControlId control, double y,
+double TransitionTimelineView::valueAtY(const Lane& lane, double y,
                                         int laneTop) const
 {
-    const auto [minimum, maximum] = controlRange(control);
+    const auto [minimum, maximum] = controlRange(lane.control);
     const double normalized = std::clamp(
-        1.0 - (y - laneTop - 8.0) / (kLaneHeight - 16.0), 0.0, 1.0);
-    double value = minimum + normalized * (maximum - minimum);
-    if (control == ControlId::FxType) value = std::round(value);
+        (laneTop + kLaneHeight - 9.0 - y) / (kLaneHeight - 16.0), 0.0, 1.0);
+    double value = std::min(maximum, minimum + normalized * (lane.maximum - minimum));
+    if (lane.control == ControlId::FxType) value = std::round(value);
     return value;
 }
 
 int TransitionTimelineView::laneAtY(double y) const
 {
-    const int top = kRulerHeight + 2 * kWaveformHeight + kActionHeight;
+    const int top = kRulerHeight + audioLaneCount() * kWaveformHeight + kActionHeight;
     if (y < top) return -1;
     const int lane = static_cast<int>((y - top) / kLaneHeight);
     return lane >= 0 && lane < static_cast<int>(lanes().size()) ? lane : -1;
@@ -566,7 +624,7 @@ int TransitionTimelineView::eventAt(const QPointF& point) const
             const QRect rect = automationRect(laneIndex);
             position = QPointF(kTimelineLeft + event.beat * pixelsPerBeat_,
                                rect.bottom() - 8.0 -
-                                   normalizedValue(event.control, event.value) *
+                                   normalizedValue(laneList[static_cast<std::size_t>(laneIndex)], event.value) *
                                        (rect.height() - 16.0));
         }
         const double candidate = QLineF(position, point).length();
@@ -603,9 +661,10 @@ void TransitionTimelineView::drawWaveform(QPainter& painter,
 
     // Draw the same frequency-band overview used by DetailWaveformView, but
     // source every pixel through the loop-aware transport trace.
-    if (binCount > 0) {
+    const auto renderBands = [&](QPainter& bands, int left, int right) {
+      if (binCount > 0) {
         const double binsPerSecond = binCount / track->durationSec;
-        for (int x = visibleRect.left(); x <= visibleRect.right(); ++x) {
+        for (int x = left; x <= right; ++x) {
             const double transitionBeat =
                 (x - kTimelineLeft) / pixelsPerBeat_;
             const auto position = transportTrace_.positionAt(role,
@@ -640,8 +699,8 @@ void TransitionTimelineView::drawWaveform(QPainter& painter,
                     const int height = static_cast<int>(
                         std::clamp(peak, 0.0f, 1.0f) * maximumHeight);
                     if (height <= 0) return;
-                    painter.setPen(color);
-                    painter.drawLine(x, centerY - height, x,
+                    bands.setPen(color);
+                    bands.drawLine(x, centerY - height, x,
                                      centerY + height);
                 };
                 drawBand(lowPeak, waveLowColor());
@@ -653,10 +712,28 @@ void TransitionTimelineView::drawWaveform(QPainter& painter,
                     peak = std::max(peak, peaks[static_cast<std::size_t>(bin)]);
                 const int height = static_cast<int>(
                     std::clamp(peak, 0.0f, 1.0f) * maximumHeight);
-                painter.setPen(QColor(138, 144, 156));
-                painter.drawLine(x, centerY - height, x, centerY + height);
+                bands.setPen(QColor(138, 144, 156));
+                bands.drawLine(x, centerY - height, x, centerY + height);
             }
         }
+      }
+    };
+    // Static audio bands are tiled; scrolling/playhead motion no longer
+    // repeats source/loop lookup and peak aggregation for every visible pixel.
+    auto& tiles = waveformTiles_[role == Role::FromDeck ? 0 : 1];
+    if (tiles.size() > 128) tiles.clear(); // bound memory for very long recipes
+    constexpr int tileWidth = 256;
+    for (int tile = visibleRect.left() / tileWidth;
+         !visibleRect.isEmpty() && tile <= visibleRect.right() / tileWidth; ++tile) {
+        auto [it, inserted] = tiles.try_emplace(tile);
+        if (inserted) {
+            it->second = QImage(tileWidth, rect.height(), QImage::Format_ARGB32_Premultiplied);
+            it->second.fill(Qt::transparent);
+            QPainter bands(&it->second);
+            bands.translate(-tile * tileWidth, -rect.top());
+            renderBands(bands, tile * tileWidth, (tile + 1) * tileWidth - 1);
+        }
+        painter.drawImage(QPoint(tile * tileWidth, rect.top()), it->second);
     }
 
     // Canonical track beats are lane-local: they repeat with the waveform at
@@ -795,9 +872,10 @@ void TransitionTimelineView::drawWaveform(QPainter& painter,
     }
 }
 
-void TransitionTimelineView::paintEvent(QPaintEvent*)
+void TransitionTimelineView::paintEvent(QPaintEvent* event)
 {
     QPainter painter(this);
+    painter.setClipRect(event->rect());
     painter.setRenderHint(QPainter::Antialiasing, true);
     painter.fillRect(rect(), QColor(18, 20, 24));
     const GvtFile& file = document_->file();
@@ -830,6 +908,36 @@ void TransitionTimelineView::paintEvent(QPaintEvent*)
                      Qt::AlignVCenter, tr("INCOMING\nsong beats"));
     drawWaveform(painter, waveformRect(0), outgoing_, Role::FromDeck);
     drawWaveform(painter, waveformRect(1), incoming_, Role::ToDeck);
+    if (audioLaneCount() == 3) {
+        const auto& tone = *file.tonePlay;
+        const QRect rect = waveformRect(2);
+        const QColor color(183, 139, 240);
+        painter.fillRect(rect, QColor(27, 22, 36));
+        painter.setPen(color);
+        painter.drawText(QRect(6, rect.top(), kTimelineLeft - 10, rect.height()),
+                         Qt::AlignVCenter, tr("TONE PLAY\n%1% volume").arg(qRound(tone.gain * 100)));
+        const auto clip = [&](double beat, double duration, int pitch,
+                              double level, bool hold) {
+            QRectF box(kTimelineLeft + beat * pixelsPerBeat_,
+                       rect.top() + (hold ? rect.height() / 2 : 6),
+                       std::max(2.0, duration * pixelsPerBeat_),
+                       rect.height() / 2 - 10);
+            if (!box.intersects(painter.clipBoundingRect())) return;
+            QColor fill = color;
+            fill.setAlphaF(0.2 + 0.6 * std::clamp(tone.gain * level, 0.0, 1.0));
+            painter.setPen(color);
+            painter.setBrush(fill);
+            painter.drawRoundedRect(box, 3, 3);
+            painter.drawText(box.adjusted(4, 0, -2, 0), Qt::AlignVCenter,
+                             (hold ? tr("Hold · ") : QString()) + tonePlayPitchName(pitch));
+        };
+        for (const auto& note : tone.notes)
+            clip(note.beat, note.duration, note.pitch, note.velocity, false);
+        if (tone.sustain && tone.sustain->enabled)
+            clip(tone.sustain->beat, tone.sustain->duration,
+                 tone.sustain->pitch, tone.sustain->gain, true);
+    }
+
 
     painter.fillRect(actionRect(), QColor(25, 28, 34));
     painter.setPen(themeDimText());
@@ -866,6 +974,16 @@ void TransitionTimelineView::paintEvent(QPaintEvent*)
                                laneRect.height()), Qt::AlignVCenter,
                          roleText(lane.role).left(3).toUpper() + QLatin1Char(' ') +
                              controlText(lane.control));
+        if (isEqControl(lane.control)) {
+            const double neutralY = laneRect.bottom() - 8.0 -
+                normalizedValue(lane, 0.5) * (laneRect.height() - 16.0);
+            painter.setPen(QPen(QColor(110, 142, 150, 100), 1, Qt::DashLine));
+            painter.drawLine(QPointF(laneRect.left(), neutralY),
+                             QPointF(laneRect.right(), neutralY));
+            painter.setPen(themeDimText());
+            painter.drawText(QRect(6, laneRect.bottom() - 20, kTimelineLeft - 10, 18),
+                             Qt::AlignLeft, tr("0.5 neutral"));
+        }
         std::vector<int> indices;
         for (int i = 0; i < static_cast<int>(file.events.size()); ++i) {
             const GvtEvent& event = file.events[static_cast<std::size_t>(i)];
@@ -879,7 +997,7 @@ void TransitionTimelineView::paintEvent(QPaintEvent*)
             if (eventIndex == dragEvent_) event = dragPreview_;
             const QPointF point(
                 kTimelineLeft + event.beat * pixelsPerBeat_,
-                laneRect.bottom() - 8.0 - normalizedValue(event.control, event.value) *
+                laneRect.bottom() - 8.0 - normalizedValue(lane, event.value) *
                     (laneRect.height() - 16.0));
             if (havePrevious) {
                 painter.setPen(QPen(event.curve == Curve::SCurve
@@ -1177,9 +1295,12 @@ void TransitionTimelineView::mouseMoveEvent(QMouseEvent* event)
             for (int lane = 0; lane < static_cast<int>(laneList.size()); ++lane) {
                 if (laneList[static_cast<std::size_t>(lane)].role == dragPreview_.role &&
                     laneList[static_cast<std::size_t>(lane)].control == dragPreview_.control) {
-                    dragPreview_.value = valueAtY(dragPreview_.control,
-                                                   event->position().y(),
-                                                   automationRect(lane).top());
+                    // A timing-only drag must not clip a saved/typed EQ boost.
+                    if (!isEqControl(dragPreview_.control) ||
+                        std::fabs(event->position().y() - dragStart_.y()) > 3.0)
+                        dragPreview_.value = valueAtY(laneList[static_cast<std::size_t>(lane)],
+                                                      event->position().y(),
+                                                      automationRect(lane).top());
                     break;
                 }
             }
@@ -1268,7 +1389,7 @@ void TransitionTimelineView::mouseDoubleClickEvent(QMouseEvent* event)
     added.role = lane.role;
     added.control = lane.control;
     added.beat = beatAtX(event->position().x(), event->modifiers());
-    added.value = valueAtY(lane.control, event->position().y(),
+    added.value = valueAtY(lane, event->position().y(),
                            automationRect(laneIndex).top());
     added.curve = Curve::Linear;
     document_->mutate(tr("Add automation point"), [added](GvtFile& file) {
@@ -1281,137 +1402,8 @@ void TransitionTimelineView::mouseDoubleClickEvent(QMouseEvent* event)
     event->accept();
 }
 
-struct TransitionEditorWindow::Preview final : AudioPreviewSource {
-    ControlBus bus;
-    AudioEngine engine {&bus};
-    TransitionPlayer player {&bus, &engine};
-    GvtFile file;
-    TrackDataPtr outgoing;
-    TrackDataPtr incoming;
-    std::array<float, kPreviewRingFrames * 2U> ring {};
-    std::array<double, kPreviewRingFrames> ringBeats {};
-    std::atomic<double> audibleBeat {0.0};
-    std::atomic<std::uint64_t> writeFrame {0};
-    std::atomic<std::uint64_t> readFrame {0};
-    double beat = 0.0;
-    double endBeat = 0.0;
-    bool active = false;
-    bool leased = false;
-
-
-    void clearRing()
-    {
-        readFrame.store(0, std::memory_order_relaxed);
-        writeFrame.store(0, std::memory_order_relaxed);
-        audibleBeat.store(beat, std::memory_order_relaxed);
-    }
-
-    void read(float* output, int frames) noexcept override
-    {
-        const std::uint64_t read = readFrame.load(std::memory_order_relaxed);
-        const std::uint64_t write = writeFrame.load(std::memory_order_acquire);
-        const int available = static_cast<int>(std::min<std::uint64_t>(
-            write - read, static_cast<std::uint64_t>(frames)));
-        for (int frame = 0; frame < available; ++frame) {
-            const std::size_t ringFrame = static_cast<std::size_t>(
-                (read + static_cast<std::uint64_t>(frame)) % kPreviewRingFrames);
-            output[static_cast<std::size_t>(frame) * 2U] = ring[ringFrame * 2U];
-            output[static_cast<std::size_t>(frame) * 2U + 1U] = ring[ringFrame * 2U + 1U];
-        }
-        std::fill(output + static_cast<std::size_t>(available) * 2U,
-                  output + static_cast<std::size_t>(frames) * 2U, 0.0f);
-        if (available > 0)
-            audibleBeat.store(ringBeats[static_cast<std::size_t>(
-                (read + static_cast<std::uint64_t>(available) - 1) % kPreviewRingFrames)],
-                std::memory_order_release);
-        readFrame.store(read + static_cast<std::uint64_t>(available),
-                        std::memory_order_release);
-    }
-
-    bool reset(const GvtFile& source, TrackDataPtr out, TrackDataPtr in,
-               StemSetPtr outStems, StemSetPtr inStems,
-               AudioEngine& live, int liveOutgoing, QString* error)
-    {
-        player.abort();
-        transitionPlayerUseExternalClock(&player, true);
-        file = source;
-        outgoing = std::move(out);
-        incoming = std::move(in);
-        engine.deck(0).loadTrack(outgoing);
-        engine.deck(1).loadTrack(incoming);
-        if (outStems) engine.deck(0).attachStems(std::move(outStems));
-        if (inStems) engine.deck(1).attachStems(std::move(inStems));
-        copyTransitionPlaybackContext(live, liveOutgoing, bus, engine);
-        prepareTransitionSetup(bus, engine, file, 0);
-        positionTransitionPerform(engine, file, 0);
-        // Arm before PLAY, exactly as the main Perform button does. Initial
-        // incoming transport and every event now run through TransitionPlayer.
-        if (!player.arm(file, 0, true, error)) return false;
-        bus.dispatch({0, ControlId::Play, 1.0}, Origin::Replay);
-        beat = 0.0;
-        endBeat = file.endBeat.value_or(latestBeat(file) + 1.0);
-        clearRing();
-        transitionPlayerAdvanceToBeat(&player, beat);
-        return true;
-    }
-
-    void dispatch(Role role, ControlId control, double value)
-    {
-        if (control == ControlId::Crossfader) return;
-        bus.dispatch({role == Role::FromDeck ? 0 : 1, control, value}, Origin::Ui);
-    }
-
-    void renderBlock(float* output, bool enqueue, int frames = kPreviewFrames)
-    {
-        transitionPlayerAdvanceToBeat(&player, beat);
-        const double startBeat = beat;
-        engine.renderOffline(output, frames);
-        const double bpm = engine.deck(0).effectiveBpm() > 0.0
-                               ? engine.deck(0).effectiveBpm() : file.masterBpm;
-        beat += static_cast<double>(frames) /
-                static_cast<double>(kSampleRate) * bpm / 60.0;
-        if (!enqueue) return;
-        const std::uint64_t write = writeFrame.load(std::memory_order_relaxed);
-        for (int frame = 0; frame < frames; ++frame) {
-            const std::size_t ringFrame = static_cast<std::size_t>(
-                (write + static_cast<std::uint64_t>(frame)) % kPreviewRingFrames);
-            ring[ringFrame * 2U] = output[static_cast<std::size_t>(frame) * 2U];
-            ring[ringFrame * 2U + 1U] = output[static_cast<std::size_t>(frame) * 2U + 1U];
-            ringBeats[ringFrame] = startBeat + (beat - startBeat) *
-                static_cast<double>(frame + 1) / frames;
-        }
-        writeFrame.store(write + static_cast<std::uint64_t>(frames), std::memory_order_release);
-    }
-
-    void primeTo(double wantedBeat)
-    {
-        std::array<float, static_cast<std::size_t>(kPreviewFrames) * 2U> scratch {};
-        wantedBeat = std::clamp(wantedBeat, 0.0, endBeat);
-        while (beat + 1e-9 < wantedBeat) {
-            transitionPlayerAdvanceToBeat(&player, beat);
-            const double bpm = engine.deck(0).effectiveBpm() > 0.0
-                ? engine.deck(0).effectiveBpm() : file.masterBpm;
-            const int frames = std::clamp(static_cast<int>(std::ceil(
-                (wantedBeat - beat) * 60.0 / bpm * kSampleRate - 1e-8)),
-                1, kPreviewFrames);
-            renderBlock(scratch.data(), false, frames);
-        }
-        clearRing();
-    }
-
-    void produce()
-    {
-        if (!active) return;
-        std::array<float, static_cast<std::size_t>(kPreviewFrames) * 2U> scratch {};
-        const std::uint64_t read = readFrame.load(std::memory_order_acquire);
-        while (writeFrame.load(std::memory_order_relaxed) - read < 1536 &&
-               beat < endBeat)
-            renderBlock(scratch.data(), true);
-        if (beat >= endBeat &&
-            writeFrame.load(std::memory_order_acquire) ==
-                readFrame.load(std::memory_order_acquire))
-            active = false;
-    }
+struct TransitionEditorWindow::Preview final : TransitionPreview {
+    bool leased = false; // UI-owned lease, released before stopping the worker
 };
 
 TransitionEditorWindow::TransitionEditorWindow(
@@ -1450,6 +1442,7 @@ TransitionEditorWindow::TransitionEditorWindow(
             incoming_ = resolveTrack(file, false);
             outgoingStems_.reset();
             incomingStems_.reset();
+            cachedStemRequests_.clear();
             timeline_->setTracks(outgoing_, incoming_);
             previousFrom = file.from;
             previousTo = file.to;
@@ -1497,7 +1490,7 @@ TransitionEditorWindow::TransitionEditorWindow(
     connect(draftTimer_, &QTimer::timeout, this,
             &TransitionEditorWindow::writeDraft);
     previewTimer_ = new QTimer(this);
-    previewTimer_->setInterval(5);
+    previewTimer_->setInterval(33); // presentation only; audio owns its own clock
     previewTimer_->setTimerType(Qt::PreciseTimer);
     connect(previewTimer_, &QTimer::timeout, this,
             &TransitionEditorWindow::updatePreviewTick);
@@ -1810,7 +1803,7 @@ void TransitionEditorWindow::buildUi()
     eventBeatSpin_->setKeyboardTracking(false);
     eventBeatSpin_->setToolTip(tr("timeline.at_beat: WHEN this action happens after transition start. "
         "This does not change its cue's source position. Decimal beats are allowed."));
-    eventValueSpin_ = new QDoubleSpinBox(eventsPage);
+    eventValueSpin_ = new EventValueSpinBox(eventsPage);
     eventValueSpin_->setRange(-1024.0, 1024.0);
     eventValueSpin_->setDecimals(6);
     eventValueSpin_->setObjectName(QStringLiteral("transitionEditorEventValue"));
@@ -1932,10 +1925,11 @@ void TransitionEditorWindow::buildUi()
             const QScopedValueRollback guard(refreshing_, true);
             const ControlId control = static_cast<ControlId>(
                 controlCombo_->currentData().toInt());
-            const auto [minimum, maximum] = controlEditRange(control);
-            eventValueSpin_->setRange(minimum, maximum);
+            static_cast<EventValueSpinBox*>(eventValueSpin_)->setControl(control);
             if (selectedEvent_ < 0)
                 eventValueSpin_->setValue(defaultControlValue(control));
+            else if (isEqControl(control))
+                eventValueSpin_->setValue(std::min(0.5, eventValueSpin_->value()));
             if (controlIsTrigger(control))
                 curveCombo_->setCurrentIndex(
                     curveCombo_->findData(static_cast<int>(Curve::Step)));
@@ -2222,8 +2216,13 @@ void TransitionEditorWindow::buildUi()
         auto* title = new QLabel(label, host);
         title->setAlignment(Qt::AlignCenter);
         auto* slider = new QSlider(Qt::Horizontal, host);
+        slider->setObjectName(QStringLiteral("transitionEditorSlider_%1_%2")
+            .arg(static_cast<int>(role)).arg(static_cast<int>(control)));
         slider->setRange(0, 1000);
-        const auto [minimum, maximum] = controlEditRange(control);
+        const auto [minimum, maximum] = controlRange(control);
+        if (isEqControl(control))
+            slider->setToolTip(tr("EQ: 0 = cut, 0.5 = neutral (maximum here). "
+                                 "For a boost, type a value up to 1.0 in Events → Value."));
         slider->setValue(static_cast<int>(
             (defaultControlValue(control) - minimum) /
             (maximum - minimum) * 1000.0));
@@ -2258,6 +2257,8 @@ void TransitionEditorWindow::buildUi()
         auto* title = new QLabel(label, host);
         title->setAlignment(Qt::AlignCenter);
         auto* selector = new QComboBox(host);
+        selector->setObjectName(QStringLiteral("transitionEditorAssignableControl_%1")
+            .arg(static_cast<int>(role)));
         for (const ControlId control : {
                  ControlId::Tempo, ControlId::EqHigh, ControlId::EqMid,
                  ControlId::FxWet, ControlId::FxBeats,
@@ -2265,11 +2266,18 @@ void TransitionEditorWindow::buildUi()
                  ControlId::StemBass, ControlId::StemDrums})
             selector->addItem(controlText(control), static_cast<int>(control));
         auto* slider = new QSlider(Qt::Horizontal, host);
+        slider->setObjectName(QStringLiteral("transitionEditorAssignableSlider_%1")
+            .arg(static_cast<int>(role)));
         slider->setRange(0, 1000);
         const auto setDefault = [selector, slider] {
+            const QSignalBlocker blocker(slider);
             const ControlId control = static_cast<ControlId>(
                 selector->currentData().toInt());
             const auto [minimum, maximum] = controlRange(control);
+            slider->setToolTip(isEqControl(control)
+                ? tr("EQ: 0 = cut, 0.5 = neutral (maximum here). "
+                     "For a boost, type a value up to 1.0 in Events → Value.")
+                : QString());
             slider->setValue(static_cast<int>(std::clamp(
                 (defaultControlValue(control) - minimum) /
                     (maximum - minimum), 0.0, 1.0) * 1000.0));
@@ -2503,6 +2511,7 @@ bool TransitionEditorWindow::createTransition()
     incoming_ = incoming;
     outgoingStems_.reset();
     incomingStems_.reset();
+    cachedStemRequests_.clear();
     setWorkingFile(file, true);
     return true;
 }
@@ -2524,6 +2533,7 @@ void TransitionEditorWindow::openTransition(const GvtFile& original)
     incoming_ = resolveTrack(file, false);
     outgoingStems_.reset();
     incomingStems_.reset();
+    cachedStemRequests_.clear();
     // Reset to the saved document first so restoring a draft is a real undoable
     // edit. Resetting directly to `file` would create a no-op undo command and
     // make Undo incapable of returning to the on-disk version.
@@ -2565,6 +2575,7 @@ void TransitionEditorWindow::refreshUi()
     refreshing_ = true;
     detailsPending_ = false;
     const GvtFile& file = document_->file();
+    humanActions_ = humanTransitionActions(file);
     toneEditor_->setTrack(outgoing_);
     toneEditor_->refresh();
     nameEdit_->setText(file.name);
@@ -2620,6 +2631,20 @@ void TransitionEditorWindow::refreshUi()
 
 void TransitionEditorWindow::updateValidation()
 {
+    // Decode existing cached stems automatically; never start separation here.
+    if (stemSeparator_) {
+        const auto restore = [this](Role role, const TrackDataPtr& track,
+                                    const StemSetPtr& stems) {
+            if (endpointNeedsStems(role) && track && !stems &&
+                !cachedStemRequests_.contains(track->fingerprint) &&
+                stemSeparator_->hasCached(*track)) {
+                cachedStemRequests_.insert(track->fingerprint);
+                stemSeparator_->requestStems(track);
+            }
+        };
+        restore(Role::FromDeck, outgoing_, outgoingStems_);
+        restore(Role::ToDeck, incoming_, incomingStems_);
+    }
     QStringList errors = document_->validationErrors();
     if (!outgoing_ || !incoming_)
         errors.append(tr("Preview needs compatible local audio for both endpoints"));
@@ -2652,6 +2677,7 @@ bool TransitionEditorWindow::endpointNeedsStems(Role role) const
         initialUsesStems(role == Role::FromDeck ? file.initialFrom
                                                : file.initialTo))
         return true;
+    if (role == Role::FromDeck && tonePlayNeedsVocalStems(file.tonePlay)) return true;
     return std::any_of(file.events.begin(), file.events.end(),
                        [role](const GvtEvent& event) {
         return event.role == role && isStemControl(event.control);
@@ -2723,8 +2749,10 @@ void TransitionEditorWindow::selectEvent(int index)
     if (index >= 0) {
         if (eventsTabIndex_ >= 0)
             inspectorTabs_->setCurrentIndex(eventsTabIndex_);
-        if (eventTable_->currentRow() != index)
+        if (eventTable_->currentRow() != index) {
+            const QSignalBlocker blocker(eventTable_); // don't select/populate twice
             eventTable_->selectRow(index);
+        }
         if (QTableWidgetItem* item = eventTable_->item(index, 0))
             eventTable_->scrollToItem(item,
                                       QAbstractItemView::PositionAtCenter);
@@ -2815,8 +2843,7 @@ void TransitionEditorWindow::updateEventInspector()
         const ControlId control = static_cast<ControlId>(
             controlCombo_->currentData().toInt());
         eventReferenceEdit_->setEnabled(controlUsesTransitionReference(control));
-        const auto [minimum, maximum] = controlEditRange(control);
-        eventValueSpin_->setRange(minimum, maximum);
+        static_cast<EventValueSpinBox*>(eventValueSpin_)->setControl(control);
         eventValueSpin_->setValue(defaultControlValue(control));
         curveCombo_->setCurrentIndex(
             curveCombo_->findData(static_cast<int>(Curve::Step)));
@@ -2847,8 +2874,7 @@ void TransitionEditorWindow::updateEventInspector()
     controlCombo_->setCurrentIndex(
         controlCombo_->findData(static_cast<int>(event.control)));
     eventBeatSpin_->setValue(event.beat);
-    const auto [minimum, maximum] = controlEditRange(event.control);
-    eventValueSpin_->setRange(minimum, maximum);
+    static_cast<EventValueSpinBox*>(eventValueSpin_)->setControl(event.control);
     eventValueSpin_->setValue(event.value);
     curveCombo_->setCurrentIndex(curveCombo_->findData(static_cast<int>(event.curve)));
     eventReferenceEdit_->setText(!event.cueId.isEmpty() ? event.cueId
@@ -2877,8 +2903,10 @@ void TransitionEditorWindow::updateEditingHelp()
     else if (controlIsTrigger(control) || control == ControlId::FxOn ||
              control == ControlId::Quantize)
         units = tr("1 = press / on; 0 = release / off. Button actions are instantaneous.");
-    else if (control == ControlId::EqLow || control == ControlId::EqMid ||
-             control == ControlId::EqHigh || control == ControlId::Filter)
+    else if (isEqControl(control))
+        units = tr("EQ: 0 = cut, 0.5 = neutral. Drags, sliders and arrow steps stop at 0.5. "
+                   "For a boost, type a value up to 1.0 here.");
+    else if (control == ControlId::Filter)
         units = tr("Normalized knob: 0…1; 0.5 is the neutral center.");
     else
         units = tr("Normalized level: 0 = 0%, 0.5 = 50%, 1 = 100%.");
@@ -2894,7 +2922,7 @@ void TransitionEditorWindow::updateEditingHelp()
     }
     const auto& event = file.events[static_cast<std::size_t>(selectedEvent_)];
     editSourceButton_->setEnabled(!event.cueId.isEmpty() || !event.loopId.isEmpty());
-    for (const auto& action : humanTransitionActions(file)) {
+    for (const auto& action : humanActions_) {
         if (action.kind == HumanActionKind::HotCueStart &&
             std::find(action.eventIndices.begin(), action.eventIndices.end(),
                       selectedEvent_) != action.eventIndices.end()) {
@@ -3702,6 +3730,7 @@ void TransitionEditorWindow::setEndpoint(bool outgoing)
     });
     if (outgoing) outgoing_ = track; else incoming_ = track;
     if (outgoing) outgoingStems_.reset(); else incomingStems_.reset();
+    cachedStemRequests_.clear();
     timeline_->setTracks(outgoing_, incoming_);
     requiresSaveAs_ = true;
     statusBar()->showMessage(
@@ -3844,6 +3873,7 @@ bool TransitionEditorWindow::maybeRecoverUnsavedDraft()
         incoming_ = resolveTrack(recovered, false);
         outgoingStems_.reset();
         incomingStems_.reset();
+        cachedStemRequests_.clear();
         setWorkingFile(recovered, true);
         statusBar()->showMessage(tr("Recovered unsaved transition draft"),
                                  5000);
@@ -4267,7 +4297,9 @@ void TransitionEditorWindow::auditionSample(int pitch, bool sustain)
         if (!audition.tonePlay->sustain) return;
         audition.tonePlay->notes.clear();
         audition.tonePlay->sustain->beat = 0;
-        audition.tonePlay->sustain->duration = std::min(8.0, audition.tonePlay->sustain->duration);
+        const auto &glide = audition.tonePlay->sustain->pitchGlide;
+        audition.tonePlay->sustain->duration = std::min(
+            std::max(8.0, glide ? glide->delay + glide->duration + 2 : 8.0), audition.tonePlay->sustain->duration);
         auditionEnd = audition.tonePlay->sustain->duration;
     } else audition.tonePlay->sustain.reset();
     audition.tonePlay->replaceOutgoing = false;
@@ -4287,7 +4319,7 @@ void TransitionEditorWindow::startOrPausePreview()
             liveEngine_->releaseExclusivePreview(preview_.get());
             preview_->leased = false;
         }
-        preview_->active = false;
+        preview_->stop();
         timeline_->setPlayheadBeat(std::min(preview_->audibleBeat.load(), preview_->endBeat));
         previewPaused_ = true;
         previewTimer_->stop();
@@ -4346,19 +4378,19 @@ bool TransitionEditorWindow::beginPreviewAt(double beat, bool establishCue, cons
     };
     if (sameAsset(liveEngine_->deck(1).track(), outgoing_) ||
         sameAsset(liveEngine_->deck(0).track(), incoming_)) liveOutgoing = 1;
-    if (!preview_->reset(audition ? *audition : document_->file(), outgoing_, incoming_,
-                         outgoingStems_, incomingStems_, *liveEngine_,
-                         liveOutgoing, &error)) {
+    if (!preview_->prepare(audition ? *audition : document_->file(), outgoing_, incoming_,
+                         outgoingStems_, incomingStems_,
+                         captureTransitionPlaybackContext(*liveEngine_, liveOutgoing),
+                         beat, &error)) {
         QMessageBox::warning(this, tr("Could not prepare preview"), error);
         return false;
     }
-    preview_->primeTo(beat);
     if (!liveEngine_->acquireExclusivePreview(preview_.get(), &error)) {
+        preview_->stop();
         QMessageBox::warning(this, tr("Could not start preview"), error);
         return false;
     }
     preview_->leased = true;
-    preview_->active = true;
     toneAudition_ = false;
     previewPaused_ = false;
     if (establishCue || !previewCueValid_) {
@@ -4366,7 +4398,6 @@ bool TransitionEditorWindow::beginPreviewAt(double beat, bool establishCue, cons
         previewCueValid_ = true;
     }
     emit previewStateChanged(true);
-    preview_->produce();
     previewTimer_->start();
     playButton_->setText(tr("❚❚ PAUSE (SPACE)"));
     stopButton_->setEnabled(true);
@@ -4394,7 +4425,7 @@ void TransitionEditorWindow::endPreview(bool returnToCue)
         preview_->leased = false;
     }
     const bool hadTake = !takeEvents_.empty();
-    preview_->active = false;
+    preview_->stop();
     toneAudition_ = false;
     previewPaused_ = false;
     keyboardCueHeld_ = false;
@@ -4423,7 +4454,6 @@ void TransitionEditorWindow::returnPlayheadToPreviewCue()
 
 void TransitionEditorWindow::updatePreviewTick()
 {
-    preview_->produce();
     const double audibleBeat = std::min(preview_->audibleBeat.load(), preview_->endBeat);
     timeline_->setPlayheadBeat(audibleBeat);
     toneEditor_->setPlayhead(audibleBeat);
@@ -4433,7 +4463,12 @@ void TransitionEditorWindow::updatePreviewTick()
     timelineScroll_->horizontalScrollBar()->setValue(
         std::max(0, x - timelineScroll_->viewport()->width() / 2));
     followEventSequence(timeline_->playheadBeat());
-    if (!preview_->active) stopPreview();
+    setProperty("previewUnderruns", QVariant::fromValue<qulonglong>(preview_->underruns()));
+    if (!preview_->active) {
+        const QString failure = preview_->failure();
+        stopPreview();
+        if (!failure.isEmpty()) statusBar()->showMessage(tr("Preview stopped: %1").arg(failure));
+    }
 }
 
 void TransitionEditorWindow::recordControlValue(Role role, ControlId control,
@@ -4452,7 +4487,7 @@ void TransitionEditorWindow::recordControlValue(Role role, ControlId control,
     event.control = control;
     event.value = value;
     event.curve = controlIsTrigger(control) ? Curve::Step : Curve::Linear;
-    event.beat = preview_->active ? preview_->beat : timeline_->playheadBeat();
+    event.beat = preview_->active ? preview_->renderedBeat.load() : timeline_->playheadBeat();
     if (preview_->active) {
         preview_->dispatch(role, control, value);
         if (!toneAudition_ && writeAutomationCheck_->isChecked())

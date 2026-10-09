@@ -116,6 +116,53 @@ int main(int argc, char** argv)
     using namespace gvt;
     QCoreApplication app(argc, argv);
 
+    // A sync tap records its exact resolved tempo and phase as two portable
+    // steps. Repeated syncs must never become interpolated tempo-fader moves.
+    for (int follower : {0,1}) {
+        ControlBus syncBus; AudioEngine syncEngine(&syncBus);
+        syncEngine.deck(0).loadTrack(makeTrack(127.987654321));
+        syncEngine.deck(1).loadTrack(makeTrack(113.765432109));
+        auto& target=syncEngine.deck(follower);
+        auto& leader=syncEngine.deck(1-follower);
+        target.seekSec(1.13); leader.seekSec(.37);
+        leader.tempoRatio.store(1.037654321);
+        TransitionRecorder syncRecorder(&syncBus,&syncEngine);
+        syncRecorder.start(0);
+        std::vector<double> ratios;
+        for (int press=0;press<2;++press) {
+            if(press) leader.tempoRatio.store(1.041234567);
+            syncBus.dispatch({follower,ControlId::BeatSync,1},Origin::Midi);
+            ratios.push_back(target.tempoRatio.load());
+        }
+        const auto synced=syncRecorder.finish();
+        CHECK(synced.events.size()==4);
+        for(size_t i=0;i<synced.events.size();++i) {
+            const auto& event=synced.events[i];
+            CHECK(event.curve==Curve::Step);
+            CHECK(event.gestureControl==ControlId::Count);
+            CHECK(event.role==(follower==0 ? Role::FromDeck:Role::ToDeck));
+            CHECK(event.control==(i%2 ? ControlId::TempoSync:ControlId::Tempo));
+            if(i%2==0) CHECK(std::abs(event.value-ratios[i/2])<1e-14);
+        }
+        GvtFile roundtrip; QString error;
+        CHECK(transitionParse(transitionSerialize(synced),roundtrip,&error));
+        CHECK(roundtrip.events.size()==4);
+        if(roundtrip.events.size()==4) {
+            // Replay uses the recorded value, even if the other deck has
+            // subsequently changed. Legacy tempo_sync remains phase-only.
+            leader.tempoRatio.store(1.2); target.tempoRatio.store(.8);
+            for(const auto& e:roundtrip.events)
+                syncBus.dispatch({follower,e.control,e.value},Origin::Replay);
+            CHECK(std::abs(target.tempoRatio.load()-ratios.back())<1e-12);
+        }
+        // Sync before Record is captured accurately in initial state too.
+        syncBus.dispatch({follower,ControlId::BeatSync,1},Origin::Ui);
+        syncRecorder.start(0);
+        const auto preSynced=syncRecorder.finish();
+        CHECK(std::abs(preSynced.from.bpm*preSynced.initialFrom.tempoRatio-
+                       preSynced.to.bpm*preSynced.initialTo.tempoRatio)<1e-12);
+    }
+
     for (bool keyLock : {false, true})
         for (int fromDeck : {0, 1}) {
             prime_detects_entry_crossed_between_polls(keyLock, fromDeck, 7200);

@@ -190,14 +190,20 @@ void TransitionStore::setSongCatalog(SongCatalog* catalog)
     impl_->catalog = catalog;
 }
 
+QString TransitionStore::endpointSongBinding(const GvtFile& file, bool outgoing) const
+{
+    if (!impl_->catalog) return {};
+    QString bound = impl_->catalog->songIdForEndpoint(file.id, outgoing);
+    if (bound.isEmpty() && !file.legacySourceId.isEmpty())
+        bound = impl_->catalog->songIdForEndpoint(file.legacySourceId, outgoing);
+    return bound;
+}
+
 bool TransitionStore::matchesEndpoint(const GvtFile& file, bool outgoing,
                                       const TrackData& track) const
 {
-    if (impl_->catalog && !track.songId.isEmpty()) {
-        QString bound = impl_->catalog->songIdForEndpoint(file.id, outgoing);
-        if (bound.isEmpty() && !file.legacySourceId.isEmpty())
-            bound = impl_->catalog->songIdForEndpoint(
-                file.legacySourceId, outgoing);
+    if (!track.songId.isEmpty()) {
+        const QString bound = endpointSongBinding(file, outgoing);
         if (!bound.isEmpty()) return bound == track.songId;
     }
     const GvtTrackRef& ref = outgoing ? file.from : file.to;

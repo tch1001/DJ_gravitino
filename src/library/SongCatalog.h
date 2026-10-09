@@ -4,6 +4,7 @@
 
 #include <QString>
 #include <QStringList>
+#include <QMap>
 #include <memory>
 #include <vector>
 
@@ -37,6 +38,11 @@ public:
     QString songIdForAsset(const QString& assetPath) const;
     QStringList assetsForSong(const QString& songId) const;
     double canonicalBeatOffsetForAsset(const QString& assetPath) const;
+
+    // Library file moves retain arrangement IDs, offsets and endpoint bindings.
+    // Refuse collisions or externally changed catalog data; never rematch audio.
+    bool validateRelocation(const QMap<QString, QString>& paths, QString* error) const;
+    bool relocateAssets(const QMap<QString, QString>& paths, QString* error);
 
     void rebuildTransitionGraph(const std::vector<GvtFile>& transitions);
     std::vector<CatalogTransitionLink> transitionsForSong(

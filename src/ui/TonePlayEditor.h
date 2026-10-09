@@ -9,6 +9,7 @@ class QDoubleSpinBox;
 class QComboBox;
 class QLabel;
 class QScrollBar;
+class QSlider;
 class QPushButton;
 namespace gvt {
 class TransitionEditorDocument;
@@ -36,13 +37,20 @@ class TonePlayEditor final : public QWidget {
     ToneSampleView *sample_;
     TonePianoRoll *roll_;
     QScrollBar *sampleScroll_;
+    QSlider *volumeFader_;
     QCheckBox *enabled_;
     QCheckBox *replace_;
+    QCheckBox *vocalsOnly_;
     QCheckBox *sustainEnabled_, *editSustain_;
     QPushButton *sustainPreview_;
     QDoubleSpinBox *holdBeat_, *holdDuration_, *holdGain_, *loopStart_, *loopEnd_;
     QDoubleSpinBox *crossfade_, *attack_, *release_;
     QComboBox *holdPitch_;
+    QCheckBox *glideEnabled_;
+    QComboBox *glidePitch_;
+    QDoubleSpinBox *glideDuration_, *glideDelay_;
+    QCheckBox *continueVocal_;
+    QDoubleSpinBox *continueBeat_;
     QCheckBox *effectsEnabled_;
     QDoubleSpinBox *echo_, *reverb_, *echoBeats_, *tailBeats_, *holdDucking_;
     QDoubleSpinBox *start_, *end_, *gain_, *noteBeat_, *noteDuration_, *noteVelocity_;

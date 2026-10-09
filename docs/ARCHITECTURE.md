@@ -23,6 +23,26 @@ Never let a module reach around the bus to poke the audio engine directly
 
 ## Modules
 
+### iPhone companion
+
+`mobile/App` is a portrait SwiftUI surface. `src/mobile/MobileRuntime` owns a
+dedicated private playback thread and uses the existing ControlBus, setup,
+TransitionPlayer external clock and DSP; AVAudioEngine only drains a bounded
+lock-free PCM ring. There is no second Swift scheduler. `TrackAudio.cpp` extracts
+the existing decoder/hash/waveform helpers from TrackData.cpp; desktop analysis
+is unchanged. Mobile imports use exact saved grids, never new beat analysis.
+
+`MobilePackage` exports copies into an isolated temporary directory. Its
+separately versioned manifest carries byte hashes, effective grids, canonical
+offsets, playback context, required stems and legacy cue/loop fallback data;
+the recipe is copied byte-for-byte. `MobileShareDialog` owns a native Swift iroh
+helper; closing its window revokes a 20-minute capability. Imports enforce
+size/path/hash/capability checks and commit atomically to an offline library.
+No source audio, recipe, cache or catalog is modified. See `mobile/README.md`
+for build/signing, protocol limits, verification and deferred bulk/set playback.
+
+### Desktop modules
+
 ```
 src/control/      ControlBus, ControlId enum, ControlEvent      (pure, no deps)
 src/audio/        AudioEngine (miniaudio device), Deck, Mixer   (depends: control)
@@ -31,6 +51,7 @@ src/library/      TrackLibrary, SongCatalog, TransitionStore    (depends: analys
 src/transitions/  typed model, YAML/legacy readers, Recorder,
                   Player                                        (depends: control, analysis)
 src/midi/         MidiEngine (RtMidi), Flx4Mapping, LEDs        (depends: control)
+src/ipc/          LocalServer, bounded local JSON-RPC          (depends: Qt Core/Network)
 src/ui/           MainWindow, DeckWidget, MixerWidget,
                   LibraryWidget, TransitionPanel, typed visual
                   TransitionEditor                              (depends: everything)
@@ -82,8 +103,9 @@ no widgets) so they stay testable headless.
 
 - **Audio thread** (miniaudio callback): lock-free. Reads deck/mixer parameters
   from `std::atomic<float>` members. Never allocates, never takes the GUI mutex.
-- **GUI thread**: everything else, including ControlBus dispatch (Qt signals,
-  direct connections). Parameter changes = GUI thread writes atomics.
+- **GUI thread**: widgets and live ControlBus dispatch (Qt signals, direct
+  connections). Private renderers own independent buses/engines/players on
+  their workers; never move or invoke live widget objects on those threads.
 - **Track replacement**: `Deck::loadTrack()` closes the render gate, drains
   any active callback, clears the old PCM/stems/FX state, publishes the new
   source, and returns stopped at frame zero. It must never crossfade or layer
@@ -91,13 +113,24 @@ no widgets) so they stay testable headless.
   that deck, so an old mute/solo cannot leak into the next song. The other deck,
   EQ/faders and permanent cue metadata are unchanged. Attaching prepared stems
   does not reset levels; authored transition setup may restore its own levels.
-- **Transition-editor preview**: the GUI thread renders a private two-deck
-  `AudioEngine` into a bounded lock-free stereo ring. While its exclusive
+- **Transition-editor preview**: `TransitionPreview` owns a dedicated producer
+  thread and constructs/destroys its private ControlBus, two-deck AudioEngine
+  and TransitionPlayer there. The shared external-clock player advances with
+  rendered samples, clipping blocks at authored events, cursor and end. The
+  worker fills a bounded stereo ring (64 ms target), independent of GUI timers
+  and analysis pools. Commands use a producer-side queue; callback reads only
+  PCM/timestamps and atomics, never that queue's mutex. Underruns are counted;
+  a deliberately short final callback is not starvation. While its exclusive
   preview lease is held, the live callback reads that ring into MASTER and
   neither renders nor advances the live decks. All live ControlBus origins and
   deck-loading UI are blocked for the lease. Lease release drains any
   in-flight callback before the private source can be destroyed. The callback
   remains allocation- and lock-free; preview bypasses the live master tap.
+  Release/drain the lease before stop/join/reset/destruction. Playback context
+  is captured on the GUI before handoff; the worker never reads live widgets
+  or mutates the source engine. Preparation waits for exact cursor reconstruction
+  and prefill before acquiring the lease. GUI presentation runs at 30 Hz using
+  the consumed-audio timestamp, with cached human summaries and waveform tiles.
 - **MIDI thread** (RtMidi callback): converts raw MIDI → ControlEvent, posts to
   GUI thread via queued signal. LEDs written directly from GUI thread.
 - **Library analysis**: a GUI-owned pending/urgent queue feeds QtConcurrent
@@ -114,6 +147,9 @@ no widgets) so they stay testable headless.
   internal external-clock adapter in `TransitionPlayerExt.h`; preview no
   longer owns a second scheduler/dispatch implementation. The pinned player
   header adds private adapter friends only; public signals/arm remain unchanged.
+  Player mode side-tables are thread-local; every player must remain on its
+  construction thread. Normal live Perform/Tutorial still use their GUI timer;
+  this editor fix does not claim sample-identical live-device event timing.
 - `Deck::loopWrappedSeconds()` is a read-only cumulative counter of source
   time skipped by actual forward loop wraps. Audio publishes it only after a
   successful position commit; seeks, scratches, and paused renders do not
@@ -147,8 +183,15 @@ Deck B PCM ─▶ tempo/trim/EQ/filter/FX ─┤─▶ channel fader ─┘
   64-sample de-clicks bridge touch/release, including key-lock re-entry. Release
   commits the final hand position, even for packets arriving between callbacks.
   Seeks/reloads reset the smoothing state; active loops retain their clamp bounds.
-  Untouched mouse-platter input remains an exact fine positional nudge without
-  pausing playback; jog-rim tempo bending and transition schemas are unchanged.
+  Untouched mouse-platter input is still 0.2 ms per projected pixel. While
+  playing, it queues source-frame correction for an audio-owned 20 ms phase
+  smoother, bounded to ±25% speed adjustment. It never seeks/re-primes key lock
+  at each packet, pauses transport or changes the hardware touch path. The
+  integrated correction preserves distance and reversals. Key lock uses the
+  block's average correction; ordinary resampling integrates per sample. Paused
+  input retains direct silent positioning; seeks, stops and reloads clear pending
+  movement. Active playback still wraps loops normally. Jog-rim behavior and
+  transition schemas are unchanged.
 - EQ: RBJ biquad low-shelf 250 Hz / peak 1 kHz / high-shelf 4 kHz, ±26 dB with
   full-kill at slider bottom.
 - Limiter: soft-clip tanh on master to avoid inter-deck clipping.
@@ -190,9 +233,22 @@ Deck B PCM ─▶ tempo/trim/EQ/filter/FX ─┤─▶ channel fader ─┘
 
 `BeatAnalyzer` produces `{bpm, firstBeatSec}` — a *fixed-tempo* grid (fine for
 electronic music; variable grids are a TODO). Beat position of a deck at sample
-position `p` = `(p/rate - firstBeatSec) * bpm/60`. "Sync" sets the follower
-deck's tempo ratio so its BPM matches the master and phase-aligns to the
-nearest beat. Portable transitions address canonical arrangement beats. A
+position `p` = `(p/rate - firstBeatSec) * bpm/60`. **BEAT SYNC** on either deck
+or its FLX4 button matches that deck to the OTHER deck's current effective BPM
+and phase-aligns to the nearest beat once. It does not start transport or make
+a persistent master/follower lock. It uses the selected workspace's engine;
+live and preparation decks cannot sync across workspaces. Both tracks need
+valid grids and the exact ratio must fit the engine's 0.01..4 limits; the
+selected physical fader range does not constrain sync.
+
+The appended `ControlId::BeatSync` / `beat_sync` is a runtime gesture. Recorder
+expands it into an explicit step `Tempo` ratio followed by phase-only
+`TempoSync`, at the same beat, protecting sync taps from continuous-control
+thinning/coalescing. BPM and tempo ratios retain full engine precision in new
+recordings, including initial state. Historical `tempo_sync` events keep their
+phase-only meaning; replay never derives a new ratio from a different live
+deck state. UI tempo mirrors and MIDI pickup targets observe BeatSync's result.
+Portable transitions address canonical arrangement beats. A
 confirmed local catalog binding may add one constant offset to this analyzed
 asset beat; legacy `.gvt` coordinates retain their historical asset-local
 interpretation.
@@ -240,6 +296,48 @@ cannot save setup against a file whose timestamp has since changed: reload first
 Scans reject files whose timestamp/size changes during processing. No automatic
 recovery is inferred from transition endpoint assumptions, so a newer intentional
 downbeat correction is never replaced by an older recipe's reference downbeat.
+
+## Library folder organization
+
+`TrackLibrary` retains the actual scan root (not the common ancestor inferred
+from songs) and a cached directory list, including empty nested folders. The
+library sidebar exposes New folder, Rename folder, Move folder and bulk Move
+songs. These are real filesystem moves within the scanned root, not virtual
+playlists. Folders containing transition recipes, symlinks or hidden directories
+cannot be moved; recipes and audio tags are never edited. External M3U playlists
+and saved set-plan files are not rewritten; the destination dialog says so.
+
+The always-visible **Unfiled** smart folder lists only audio whose immediate
+parent is the scan root (normally ~/Music), including queued analysis. It excludes
+every subfolder and outside-root imports; it is not a physical directory. Its
+count/selection refresh on moves, imports and rescans, and it composes with search,
+sorting and recommendations independently of the **Undone** transition-coverage
+view. Selecting it also makes New folder create a directory at the library root.
+
+Moves refuse overwrites, out-of-root paths, cross-volume moves and affected
+active analysis (including superseded scan generations). Queued song paths may
+change before analysis starts. The UI also refuses moves during playback,
+transition activity, master recording, live routing, editor use, set exports or
+stem jobs. Loaded, stopped `TrackData` objects retain their identity/PCM and get
+the new file path; pending loads and the in-memory set queue are remapped.
+
+Before any rename, saved JSON setup and the catalog are backed up under
+`~/.gravitino/cache/library-moves/<timestamp-uuid>/`, with exact originals and a
+manifest of source/destination paths. A cache migration changes only `path` and
+its SHA-1 filename: BPM/downbeat, cues, loops, hashes and unknown fields survive.
+Source caches remain available as recovery copies. Destination setup is reused
+only with exact asset evidence or identical saved content. Catalog relocation
+preserves song IDs, offsets and endpoint bindings, refusing externally changed
+or invalid data; root extensions survive. On macOS exclusive same-volume
+renames cannot replace an existing destination. Failed writes/renames roll back;
+an unsuccessful rollback explicitly identifies the recovery backup. This is a
+multi-file operation, not a crash-atomic filesystem transaction: after power
+loss consult the manifest before deleting caches or rescanning replacement audio.
+Transition reverse edges remain keyed by unchanged song IDs and recipes.
+
+`test_library_folders` uses isolated fixtures for nested/empty directories, bulk
+moves, exact grid/cue/loop preservation, cache collisions, rollback, active versus
+queued analysis, temporary UI dialogs, and loaded-deck/selection continuity.
 
 ## Transition record/replay
 
@@ -395,6 +493,18 @@ UI, or an editor lease cancel the pending pair. A matching playing outgoing
 deck can be retained. The transition table's Status column reports OUT/IN
 analysis progress, errors or missing matches, then Ready (2/2 songs); this is
 audio-analysis readiness, not a promise that optional stems are prepared.
+Status text is cached: `TransitionStatusCache` holds endpoint/asset matches,
+and a GUI timer resolves pending identity checks in at most 4 ms batches,
+yielding for 16 ms timer intervals. Progress-only notifications do not rematch
+songs. Changes to one analyzed profile invalidate only that asset; confirmed
+bindings are compared through `TransitionStore::endpointSongBinding`, including
+its legacy-ID fallback. Recipe reloads and library resets discard stale row
+references; imports append new candidates. Dirty status text is coalesced at
+100 ms and emits explicit changed roles only when its text actually changes.
+Transition search uses a separate descriptive-text role (titles, artists,
+transition name and BPM), never analysis status. Do not perform library-wide
+fingerprint matching in model `data()`, filter, or paint paths: that previously
+made hidden transition filtering starve the UI while searching for a song.
 
 Library sorting uses typed model roles: BPM and duration compare numerically,
 while Camelot keys compare by their numeric wheel position and A/B suffix.
@@ -482,6 +592,14 @@ create duplicate undo steps. Changing a point to a non-cue control clears its
 obsolete cue/loop reference instead of silently coercing it back to a cue.
 Continuous-to-continuous type edits retain the ramp curve; incomplete cue IDs
 report a non-modal error without mutating the model.
+EQ authoring has a UI-only neutral ceiling: LOW/MID/HIGH pointer edits,
+performance sliders and numeric arrow/wheel steps top out at 0.5 (unity gain).
+Events → Value still accepts explicit numeric boosts up to 1.0, as do the
+numeric Initial State and All fields editors. EQ lanes normally span 0–0.5;
+lanes containing an authored boost display 0–1 with a neutral reference line.
+Selection, Undo and timing-only drags retain existing boosts. Changing another
+control type to EQ caps the proposed value at neutral. Filters, FX, stems,
+live mixer controls, playback and serialized ranges are unchanged.
 Starting preview reconstructs cursor state by rendering the private graph from
 beat zero, then routes only that graph to MASTER. It can resolve the currently
 loaded deck assets while the library scan catches up and does not mutate the
@@ -625,6 +743,15 @@ conversion. Enabled tone patterns refuse Tutorial in both UI and player, with
 an explanation on the disabled Tutor button. Legacy `.gvt` writes reject tone
 data before opening the target; modern editor saves remain separate YAML files.
 
+Optional `source_stem: vocals` (`tone-play-stem-source.v1`) selects the prepared
+outgoing vocal stem for sampler notes and ordinary holds. Preparation copies
+only the bounded slice to immutable float PCM; missing/incomplete stems fail
+closed. The default/full-mix path and old recipe sound are unchanged. The editor
+exposes Vocals only; isolated slice/key and whole-mix previews use the same
+source. The navigational waveform still shows the source song's full mix and
+the tooltip makes that distinction explicit. Stem preflight/export/phone
+requirements include this mode independently of mixer stem actions.
+
 `AudioEngine::prepareTonePlay/clearTonePlay/tonePlayBeat` manage a GUI-prepared
 immutable PCM slice and schedule. `TransitionPlayer` prepares it at arm and
 uses the appended, runtime-only `TonePlayEnable` ControlBus action to enable or
@@ -666,6 +793,19 @@ the hold is refused, not silently remapped. All-fields/YAML sees the same model.
 The background region and crossfade are authored, not automatic pitch detection;
 auditioning a steady vowel remains necessary for a natural result.
 
+Optional `TonePlayPitchGlide` (`tone-play-glide.v1`) gives the hold a target
+sampler key, motion duration and optional initial delay. The shared DSP changes resampling rate
+continuously in semitone space while preserving phase, and holds the target
+after arrival. No foreground gate/pitch, deck control or source grid changes.
+Absent glides keep the previous constant-rate path. BACKGROUND HOLD exposes
+Glide pitch / To note / Over beats / Wait before; the piano roll draws flat,
+rising/falling, then flat guide segments. Positive delays additionally require
+`tone-play-glide-delay.v1` and preserve phase through both pitch boundaries.
+Isolated Preview hold includes the delay, full glide and two target-pitch beats
+(clipped to the hold end) instead of cutting it off at eight beats.
+Validation, unknown-field retention, Undo and the same
+capability guard apply in desktop preview/Perform, export and the phone runtime.
+
 Optional `TonePlayEffects` (`tone-play-effects.v1`) sends only foreground notes
 to independent echo/reverb returns using DeckFx, leaving the direct sample
 unchanged. Return storage/type selection and wet-only initialization happen in
@@ -677,7 +817,79 @@ to the sampler and reset on prepare/clear. No shared deck FX state is modified.
 Editor slice/key audition includes the full tail; hold-only audition has no
 foreground sends. Perform, preview and offline export use the same path.
 
+Optional `TonePlaySustain::continueVocalFromBeat` (`tone-play-vocal-continuation.v1`)
+continues the vocal from an explicit canonical source frame before its first
+loop wrap. Preparation copies only the required vocal-stem slice via the GUI-only
+`Deck::preparedStems()` snapshot; missing/incomplete stems fail closed. A raw
+forward intro reaches the loop's crossfaded tail, then joins the periodic cycle
+without resetting phase. The initial sampler key must equal root (native pitch).
+The intro and periodic buffers are immutable, bounded by the existing slice
+limit; callback reads/late-entry phase integration allocate nothing. Short hits
+still use their selected full-mix/vocal source. This is phase-continuous vowel looping,
+not a claim of automatic pitch detection or a general time-stretch algorithm.
+
+The BACKGROUND HOLD panel exposes Continue live vowel / From song beat and locks
+Start note to root while active. Authors align the explicit source beat with the
+song heard at handoff (including any earlier transport changes), and fade the
+original vocal down as the hold fades up. Isolated hold audition retains the
+source coordinate while relocating only its transition onset. Desktop preflight,
+editor, set rendering and phone packaging all require outgoing stems for this
+mode even when there are no stem events. Existing holds remain byte-compatible
+and use their prior full-mix looping path.
+
 ## Offline set recording
+
+### Portrait transition video
+
+Library → Transitions → right-click → **Export portrait video…** opens a
+separate, cancellable export dialog. `--export-video RECIPE` opens that dialog
+without the main app; `--render-transition-video RECIPE --output NEW.mp4`
+is its headless equivalent. Optional `--width`, `--lead-in`, `--tail`,
+`--no-key-lock`, `--show-mixer`, and explicit outgoing/incoming audio paths
+select export presentation/context only. A single recipe and its saved grids,
+cues, loops and automation are never rewritten. Missing stems, incompatible or
+ambiguous assets, unsupported capabilities, changed source data and known
+catalog/cache grid disagreements fail closed.
+
+The `gvtvideo` target owns the Qt vector portrait painter and export dialog;
+it is not part of the mobile runtime. Its dedicated worker creates a private
+ControlBus/AudioEngine/TransitionPlayer using shared Perform setup and external
+sample-clock scheduling. Blocks split at recorded events and video boundaries.
+Actual deck positions and musical control values are sampled at each video
+frame; loop wraps, stopped decks, EQ, faders, stems and FX therefore describe
+the audio actually rendered, not an independently interpreted timeline or GUI
+timer. Source waveforms use the normal decoder's low/mid/high bands. Human
+launch gestures fold as in Event Sequence; movement captions retain individual
+ramp intervals and omit constant-value segments. The controller drawing shares
+physical target geometry with `Flx4TutorialWidget` via `Flx4SurfaceLayout.h` and
+uses the tutor's value-sensitive hardware mappings. Physical controls glow and
+count down from eight beats before each action, then show NOW for the press or
+ramp duration. Recorded pad-mode gestures retain their pad target; unsupported
+actions stay explicitly labelled APP in the action sequence. Tone-play notes
+use a falling-note piano with active keys rather than a fictitious FLX4 target.
+
+Exports default to 1080×1920, 30 fps, eight beats before entry and eight beats
+after completion, with key lock enabled. An active initial outgoing loop omits
+linear pre-roll; audio-start bounds shorten it. Tail continues the authored
+ending state, without inventing a mix/reset. Ending is rounded up by less than
+one video frame. Presentation fills the portrait with equal 32-pixel side
+margins at 1080p. Song headings sit directly above stacked waveforms; the FLX4
+board remains visible below them, followed by a large current-action cue and
+the action sequence. Tone-play clips also include the piano below the board.
+The sequence prioritizes active moves, then upcoming steps, and retains the
+last completed steps after the handoff. Pre-roll and piano idle states show
+preparation/completion captions. The composition scales uniformly at all
+export sizes; it no longer shifts left to reserve platform-specific overlay
+space. No CoreAudio device, live deck or editor MASTER lease is touched.
+
+FFmpeg receives raw RGB frames and a temporary PCM WAV, producing H.264/yuv420p
+with AAC audio and fast-start MP4. Bounded pipe waits/cancellation and a private
+temporary directory prevent partial outputs; a final no-overwrite rename
+commits only a completed export. Existing destinations are refused. FFmpeg is
+an external prerequisite, not downloaded or installed automatically. The clip
+is bounded to ten minutes and one transition. No upload/publication or source
+audio tagging occurs. Video export does not modify BPM to conceal authored
+drift: playback context and saved transition semantics remain authoritative.
 
 `SetRenderWindow` owns an ordered, read-only snapshot of transition recipes and
 metadata-only asset profiles. Its QtConcurrent worker constructs its own
@@ -689,9 +901,11 @@ decoded fingerprints must still match; changed/deleted queued recipes require
 an explicit reopen/re-add. No source transition, permanent cue or audio tag is
 written. Explicit stem preparation uses the existing cache workflow.
 
-`SetRenderer` resolves a chain of N transitions to N+1 compatible assets. It
-rejects missing/ambiguous choices, unavailable stems, unsupported recipes,
-stopped/looping incoming handoffs and next anchors already passed. The shared
+`SetRenderer` resolves chained endpoints to shared assets and disconnected
+outgoing endpoints to extra assets. The plan exposes outgoing/incoming track
+indices, missing stem indices and restart boundaries. It rejects missing or
+ambiguous choices, unavailable stems, unsupported recipes and stopped/looping
+incoming handoffs. Disconnected or passed entries use a restart boundary. The shared
 transport trace predicts these checks. Rendering uses the same setup, Perform
 positioning, semantic cue/loop resolution and external-clock TransitionPlayer
 as editor preview, not a second control scheduler. Rendering clips blocks at
@@ -708,12 +922,15 @@ knob space (not linear amplitude). All three reach their exact target before
 the next setup is applied, preventing the old instantaneous EQ reset. First
 song EQ starts at the fresh deck's neutral state; the final tail retains its
 ending EQ. A missing captured target retains the live value. An audible
-handoff with no renderable solo interval and differing EQ is refused rather
-than snapped. Faders, filter, FX and stems are not part of this EQ bridge.
+handoff with no renderable solo interval and differing BPM/EQ uses a restart
+boundary. Faders, filter, FX and stems are not part of this EQ bridge.
 The outgoing deck is retired at its authored end
 (legacy end fallback: last executable event + one beat); the incoming state
 continues until the next entry. The last song plays to file end. There is no
-invented fade, structural remapping or automatic repair of authored moves.
+modification of authored moves. At a restart boundary, the current song plays
+to its end with a three-second output fade, reaches silence, then the next
+outgoing song starts at file time zero with a three-second output fade-in.
+The two fades never overlap, and work identically in export and live streaming.
 Key lock is a set option (default on); trim defaults to unity and manual
 crossfader to center. Crossfader data in recipes remains inert.
 
@@ -740,64 +957,109 @@ paths and are not portable replacement transition documents. Both .gvt and
 .transition load through the format-neutral reader. Song-list autoselection
 uses portable files only, avoiding duplicate legacy migrations.
 
-## Protected live queue and preparation
+## Live queue decks and preparation
 
-`LiveSetSession` adapts the same `SetRenderer` orchestration to a stereo stream
-instead of a WAV sink. No second transition scheduler or BPM/EQ bridge exists.
-Its dedicated one-thread producer pool never waits behind library analysis or
-stem jobs. A bounded 30-second SPSC float ring provides backpressure on the
-producer; the device callback only copies samples using atomic cursors. Startup
-and underrun recovery prebuffer two seconds (or the remaining completed tail).
-Underruns are visible, not concealed as guaranteed gapless playback. Only two
-private decks are decoded; neither shares ControlBus with the preparation decks.
-All new tracks are freshly identity-checked, without changing grids or cues.
+`LiveSetSession` owns a separate GUI-thread ControlBus, AudioEngine and
+TransitionPlayer. Its audio source renders those live decks directly, so the
+visible mixer/transport controls affect the program immediately. A dedicated
+one-thread pool verifies and decodes the next audio/stems without competing with
+library analysis. Revision tokens discard stale loads after queue edits, stops,
+or manual takeover. Source grids, recipes and permanent cues are not rewritten.
 
-`AudioEngine::acquireLiveProgram` requires the independent FLX4 phones route and
-refuses an active editor lease. The queue exclusively replaces MASTER 1/2;
-ordinary decks now render into PHONES 3/4, including their faders/FX. Channel CUE
-can still select pre-fader monitoring. Editor exclusive preview freezes only
-those preparation decks and goes to PHONES; the program source keeps advancing
-and its MASTER tap remains recordable. No controller bus event reaches the
-private set graph. A seq_cst callback-reader gate protects external source
-lifetimes when leases are released. No new allocation or lock is in the callback.
-Both a primary four-channel FLX4 and another master device plus secondary FLX4
-phones use the existing routing. Arbitrary non-FLX4 preparation devices are not
-implemented. Losing phones never redirects preparation to MASTER. Stop, pause,
-EOF, worker failure and unplugging retain isolation; an explicit return refuses
-while preparation decks or editor preview are playing. Application shutdown
-uses `shutdownLiveProgram` to stop device/recovery and detach/drain the source
-before destroying the main-window-owned session/ring. This shutdown-only method
-is never used for the user-facing return to MASTER.
+The automatic coordinator uses the existing transition setup/player and shared
+set planning/BPM/EQ functions. A precise GUI timer dispatches automation; an
+atomic audio-frame clock advances transition time, including authored silent
+sections. The outgoing song stops at the next entry while a late decode finishes.
+Two live decks are retained, plus the bounded pending decode. There is no
+prerendered 30-second program buffer. Offline set export retains its shared
+sample-boundary streaming renderer; its PCM parity tests do not assert that GUI
+automation has sample-exact timing.
 
-The **Live queue / Record set** window reuses song-list/transition selection,
-asset choice, stem preparation and `.set.json` plans. Its live controls start,
-pause/resume, stop and explicitly leave protection; closing the window only
-hides it. Main-window close confirms stopping a running set. An on-screen
-PREP badge and alternating FLX4 PLAY/CUE lights persist until isolation ends,
-including reconnect and immediate input LED echoes. The warning changes only
-illumination, not button behavior. Physical output-volume knobs remain outside
-this software isolation guarantee.
+A separated fade join is consumed once its replacement outgoing song finishes
+loading. The coordinator then enters Solo and arms that song's forward-crossing
+trigger; the original whole-set plan must not leave it in FadeTail. Replanning
+later entries preserves this consumed state for an unchanged current entry,
+while current asset/position checks can still require a new fade join.
+The live session retains performed fade boundaries separately from pending
+restart instructions. The planner merges those live decisions with its static
+red lines, so a late queue addition or changed playback position cannot silently
+select an unmarked fallback. Completed fade markers survive later queue edits.
 
-Accepted transitions/assets/grids/key-lock are immutable snapshots. **Append**
-submits a candidate extension to the producer; it validates the chain and new
-recipe bytes at the next song boundary, or during the final song's solo tail.
-Removed/reordered/edited accepted entries, ambiguous assets, missing stems and
-already-rendered entry points are refused. During the final tail, a new anchor
-also needs one source second beyond the producer cursor. The displayed elapsed
-time/section follows consumed audio, not the producer's up-to-30-second lead.
-This first version is append-only; no skip, replace-next, or automatic fallback
-mix is invented. New requests must have a connecting recipe before appending.
-`TrackLibrary::addAudioFiles` / **File → Add request audio** insert and prioritize
-selected MP3/FLAC/WAV/AIFF files without rescanning existing rows, cancelling
-workers or replacing deck references. Added files stay at their original paths;
-the session list is not a new persisted crate. Cache/catalog registration uses
-the existing protected analysis path.
+MainWindow has two persistent deck/mixer/waveform workspaces. Selecting
+**Preparation decks** or **Live queue decks** changes the visible library,
+control targets, performance pads, pickup indicators and controller LEDs.
+The pinned `MidiEngine::setControlTarget(ControlBus*, AudioEngine*)` contract
+selects an existing, longer-lived graph and rearms absolute-control pickup.
+Both graphs retain track positions, mixer values and transport when switching.
+Manual live musical controls cancel current automation but retain the planned
+entry when its songs still match. A lock-free audio-render crossing latch fires
+only when forward playback reaches the entry, not because a GUI poll sees a
+position beyond it. Rewinding before it permits another crossing, including a
+retry after interrupting an active transition. A late decode holds at a latched
+entry; seeking elsewhere clears that latch. Loading a different live song
+cancels the pending trigger. The set can also restart at any selected song or
+transition. Paused mixing adjustments preserve pause. The status shows the
+actual live song(s), while the live waveform header shows entry beat/countdown
+or transition progress. Both live waveforms use the preparation panel's shared
+human-action/cue projection and update on entry/track/queue changes, not every
+audio or UI tick.
 
-Headless tests compare stream samples with exported PCM (within WAV quantization),
-exercise mid-tail appends, prefix/late-entry refusal, bounded buffering and
-cancellation, and verify MASTER remains unchanged during MIDI preparation,
-four-channel editor preview and loss of the headphone route. Real FLX4 routing,
-physical LEDs and sustained gig-load behavior still require hardware audition.
+`AudioEngine::acquireLiveProgram` replaces MASTER with the live graph while the
+original graph feeds the preparation output. A headphone connection is optional:
+`switchPreparationOutput` selects a separate named stereo device, automatic
+FLX4 PHONES 3/4 (empty preference), or muted (`__muted__`). Settings and Live
+Queue persist this preference; losing the preparation device never redirects
+it to MASTER. Editor preview uses the preparation route while live decks
+continue. Audio source lifetime gates drain readers before detach/destruction;
+the callback introduces no locks or allocations. Pause, stop, EOF and errors
+retain routing until explicit return; return requires stopped preparation and
+no editor preview. Shutdown drains the output before destroying the live graph.
+
+The planner adds transitions by double-click or drag and reorders with an
+internal mouse drag/insertion line. Selecting X→Y ranks Y→* suggestions first,
+then *→Y, then unrelated entries, with alphabetical order inside each group.
+Suggestion matching compares all recording-identity aliases, so an older
+gvfp1-only endpoint still matches a newer endpoint carrying that same gvfp1
+plus a structural fingerprint. Titles alone do not join conflicting identities.
+After a successful addition the old search is cleared and suggestions scroll
+to the top; explicit searches remain active while browsing existing queue rows.
+Upcoming entries can be replaced, removed or reordered while playing, with
+validation before committing to the live session. Only completed/in-flight
+transitions are protected during automatic playback. Starting at a later song
+checks its remaining suffix, so earlier missing stems do not block it.
+Right-click offers either song endpoint, direct transition start, or replacement
+with the selected available transition. The main workspace owns pause, stop
+and manual takeover; closing the planner leaves playback running.
+
+Disconnected, passed or incompatible joins play the previous song to its end
+with a three-second fade-out, then fade the next outgoing song in from its
+beginning without overlap. Faint red row boundaries mark these joins. Missing
+stems highlight song names and reveal Prepare missing stems. Queue edits never
+rewrite saved transitions. The current entry is emphasized during playback.
+
+Headless checks cover source isolation, pause/EOF, independent live/preparation
+states, manual takeover/resume, later starts with missing earlier stems,
+upcoming replacement, actual row dragging and Y→* suggestions. Export tests
+continue to compare stream samples and exported PCM within WAV quantization.
+Physical FLX4 routing/LEDs and sustained gig load still need hardware audition.
+
+## Local app control
+
+The GUI enables a same-user Unix socket after constructing MainWindow.
+`src/ipc/LocalServer` handles bounded newline-delimited JSON-RPC requests;
+`src/ui/AppControl` adapts them to the existing planner, LiveSetSession and
+ControlBus. All dispatch/serialization runs on the GUI thread. There is no
+network listener or audio-callback IPC work. MainWindow owns and destroys the
+control server before its playback/UI children.
+
+AppControl retains 1,000 timestamped diagnostic events. LiveSetSession emits
+decision events on its GUI coordinator: entry crossing, decode state, transition
+start/end, fade reasons and takeover. Diagnostics read existing transport
+atomics and include both workspace states and planner validation/markers.
+The API exposes saved recipes and grids read-only; musical controls go through
+the appropriate bus with normal UI takeover behavior. Queue changes preserve
+the live prefix and export guards. See [IPC.md](IPC.md) for commands, protocol,
+limits and `tools/gravitinoctl.py` usage.
 
 ## Testing
 

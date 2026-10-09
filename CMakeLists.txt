@@ -8,7 +8,11 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 set(CMAKE_AUTOMOC ON)
 
 list(APPEND CMAKE_PREFIX_PATH /opt/homebrew/opt/qt /opt/homebrew)
-find_package(Qt6 REQUIRED COMPONENTS Core Gui GuiPrivate Widgets Concurrent)
+find_package(Qt6 REQUIRED COMPONENTS Core Gui GuiPrivate Widgets Concurrent Network)
+
+add_library(gvtipc STATIC src/ipc/LocalServer.cpp)
+target_include_directories(gvtipc PUBLIC src)
+target_link_libraries(gvtipc PUBLIC Qt6::Core Qt6::Network)
 
 add_library(gvtqtcompat STATIC src/ui/QtAccessibilityWorkaround.mm)
 target_include_directories(gvtqtcompat PUBLIC src)
@@ -37,6 +41,7 @@ add_library(gvtcore STATIC
     src/audio/RecordingWav.cpp
     src/analysis/StemSeparator.cpp
     src/analysis/TrackData.cpp
+    src/analysis/TrackAudio.cpp
     src/analysis/BeatAnalyzer.cpp
     src/analysis/BeatGridEditor.cpp
     src/analysis/KeyAnalyzer.cpp
@@ -54,8 +59,11 @@ add_library(gvtcore STATIC
     src/transitions/TransitionRecorder.cpp
     src/transitions/TransitionPlayer.cpp
     src/transitions/TransitionPlayback.cpp
+    src/transitions/TransitionPreview.cpp
     src/transitions/SetRenderer.cpp
     src/transitions/LiveSetSession.cpp
+    src/mobile/MobilePackage.cpp
+    src/mobile/MobileRuntime.cpp
     src/midi/MidiEngine.cpp
     src/midi/Flx4Mapping.cpp
     src/midi/Flx4TutorialMap.cpp
@@ -69,10 +77,14 @@ target_link_libraries(gvtcore PUBLIC
     ${YAML_LIB}
     "-framework CoreAudio" "-framework CoreMIDI" "-framework CoreFoundation")
 
+add_library(gvtvideo STATIC src/video/TransitionVideo.cpp src/ui/TransitionVideoDialog.cpp)
+target_link_libraries(gvtvideo PUBLIC gvtcore Qt6::Widgets)
+
 add_executable(gravitino MACOSX_BUNDLE
     src/app/main.cpp
     src/app/SelfTest.cpp
     src/ui/MainWindow.cpp
+    src/ui/AppControl.cpp
     src/ui/Theme.cpp
     src/ui/DeckWidget.cpp
     src/ui/DetailWaveformView.cpp
@@ -87,7 +99,9 @@ add_executable(gravitino MACOSX_BUNDLE
     src/ui/Flx4TutorialWidget.cpp
 )
 set_target_properties(gravitino PROPERTIES MACOSX_BUNDLE FALSE) # plain binary for dev
-target_link_libraries(gravitino PRIVATE gvtcore gvtqtcompat Qt6::Widgets)
+target_link_libraries(gravitino PRIVATE gvtvideo gvtqtcompat gvtipc Qt6::Widgets)
 
 enable_testing()
+add_executable(gravitino-mobile-export mobile/tools/Export.cpp)
+target_link_libraries(gravitino-mobile-export PRIVATE gvtcore)
 add_subdirectory(tests)

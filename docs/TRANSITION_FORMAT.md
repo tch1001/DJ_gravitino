@@ -297,6 +297,13 @@ Trigger/state values use `1` for press/on and `0` for release/off. Curves are
 event is the destination of a glide from the preceding event/value in the same
 `(role, control)` stream. Interleaved controls do not split that stream.
 
+`deck.tempo_sync` is a one-shot phase alignment and does not change BPM. The
+live BEAT SYNC gesture matches the other deck's effective BPM as well; new
+recordings represent it as a step `deck.tempo` with the exact resolved ratio,
+then `deck.tempo_sync` at the same beat. Sync taps remain steps during recorder
+thinning. BPM and tempo values are not rounded by recording finalization.
+The runtime `beat_sync` control itself is excluded from portable timelines.
+
 ### Crossfader compatibility boundary
 
 Crossfader state is intentionally not part of transition semantics. New
@@ -388,6 +395,14 @@ values must be finite. Explicit transition end cannot precede enabled note
 ends. Unknown pattern/note fields round-trip losslessly. Piano-roll gestures
 and preview state are derived UI data, never serialized.
 
+Optional `performance.tone_play.source_stem` accepts `full_mix` (default,
+omitted on save) or `vocals`. `vocals` requires `tone-play-stem-source.v1`, even
+for a disabled pattern. It reads the separated outgoing vocal at the same
+canonical slice coordinates for every short note and ordinary background hold;
+there is no full-mix fallback if required stems are missing. Mixer stem levels
+still do not control the separate sampler. Existing recipes without this field
+retain their exact source and sound. Unknown source names are rejected.
+
 ### Independent background vowel (`tone-play-sustain.v1`)
 
 An optional `performance.tone_play.sustain` adds one held background voice while
@@ -429,6 +444,53 @@ object serialize and sound unchanged. This is sustain looping, not granular
 freeze or independent time stretching; unsuitable vowel boundaries can still
 sound buzzy and should be auditioned.
 
+### Held-voice pitch glide (`tone-play-glide.v1`)
+
+Optional `performance.tone_play.sustain.pitch_glide` changes only the held
+voice's pitch, continuously and linearly in semitones from `sustain.pitch` to
+`to_pitch`. Optional `delay_beats` holds the starting pitch first (default 0).
+The rise/fall then takes `duration_beats`, measured in transition beats, and
+stays at the target for the remainder of the hold. A pause before the rapid
+notes is created by placing their first event later than the pitch arrival.
+Phase is continuous: no new voice, note attack, deck seek, or change to the
+foreground notes. Tempo changes retime the glide with the shared sampler clock.
+
+```yaml
+pitch_glide:
+  to_pitch: 60
+  duration_beats: 7.68
+  delay_beats: 2
+```
+
+Duration must be finite and at least 1/64 beat; delay must be finite and
+nonnegative, and their sum must fit inside the hold. The
+target is an integer C1–C7 sampler key within ±24 semitones of `root_note`.
+Sampler keys are relative transpositions, not automatically detected vocal
+notes. Unknown glide fields round-trip. The required `tone-play-glide.v1`
+capability makes older desktop/phone players refuse playback rather than
+silently flatten the pitch movement. Document version remains 1; files without
+a glide retain their previous serialization and sound.
+Positive delays also require `tone-play-glide-delay.v1`, so early glide-capable
+players cannot silently start rising too soon. Zero delay is omitted when saved
+and retains the original immediate-glide behavior.
+
+### Continuing the sung vowel (`tone-play-vocal-continuation.v1`)
+
+Optional `sustain.continue_vocal_from_beat` is a finite canonical song beat inside
+the source slice and strictly before `loop_end_beat`. It selects the isolated
+vocal stem for **the hold only**, playing forwards from that source frame before
+the first crossfaded wrap. Subsequent wraps and pitch glides retain phase; the
+foreground notes retain their full-mix source and articulation. `sustain.pitch`
+must equal `root_note` so the vocal does not begin with a pitch jump. Prepared
+outgoing stems are required; there is no silent full-mix fallback.
+
+This is an explicit author-aligned source coordinate, not a transport seek. Pair
+it with the corresponding transition `at_beat` and an outgoing vocal fade that
+complements `attack_ms`. Moving a transition's transport may require updating
+that coordinate. Optional glide timing/target remain independent. The required
+capability prevents older players from silently substituting a restarted loop.
+Omitting the field keeps the old hold behavior and serialization unchanged.
+
 ### Independent short-note effects (`tone-play-effects.v1`)
 
 Optional `performance.tone_play.effects` adds parallel, wet-only returns to the
@@ -464,7 +526,9 @@ slice/key audition including tails. Preview hold stays dry.
 `requires` declares semantics necessary for correct playback. This build
 supports `timeline.v1`, `temporary-cues.v1`, `temporary-loops.v1`,
 `timeline-end.v1`, `tone-play.v1`, `tone-play-sustain.v1`, and
-`tone-play-effects.v1`. Unknown required capabilities allow inspection but block
+`tone-play-effects.v1`, `tone-play-glide.v1`, `tone-play-glide-delay.v1`, and
+`tone-play-vocal-continuation.v1`, and `tone-play-stem-source.v1`.
+Unknown required capabilities allow inspection but block
 Perform/Tutorial with a clear
 compatibility error.
 

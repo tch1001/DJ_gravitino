@@ -240,6 +240,57 @@ void stem_mix_and_pfl_use_the_same_scratch_trajectory()
     deck.endScratch();
     CHECK(std::abs(deck.positionSec() - 1.48) < 1.0e-9);
 }
+void mouse_jog_is_click_free_and_conserves_the_requested_fine_distance()
+{
+    for (bool keyLock : {false, true}) {
+        gvt::Deck deck;
+        deck.loadTrack(tone(220));
+        deck.preservePitch.store(keyLock);
+        deck.seekSec(.5);
+        deck.play();
+        std::array<float, 512> audio{};
+        float previous = 0, largest = 0;
+        double requested = 0;
+        for (int block = 0; block < 240; ++block) {
+            if (block > 30 && block < 90 && block % 3 == 0) {
+                const double ticks = block < 60 ? .16 : -.12;
+                const double before = deck.positionSec();
+                deck.scratch(ticks);
+                requested += ticks * .01;
+                CHECK(deck.positionSec() == before); // no discontinuity
+            }
+            deck.render(audio.data(), 256);
+            for (int i = 0; i < 256; ++i) {
+                if (block > 30) largest = std::max(largest, std::abs(audio[i*2] - previous));
+                previous = audio[i*2];
+            }
+        }
+        // Before this fix mouse events produced ~0.36 jumps on this .2 sine.
+        CHECK(largest < .02f);
+        CHECK(deck.playing.load());
+        CHECK(std::abs(deck.positionSec() - (.5 + 240.0*256/gvt::kSampleRate + requested)) < 1.1/gvt::kSampleRate);
+        deck.scratch(3);
+        deck.seekSec(.7);
+        render(deck, 4800);
+        CHECK(std::abs(deck.positionSec() - .8) < 1.1/gvt::kSampleRate);
+        deck.stop();
+        deck.scratch(.16);
+        CHECK(!deck.playing.load());
+        CHECK(std::abs(deck.positionSec() - .8016) < 1.1/gvt::kSampleRate);
+        deck.seekSec(1.2);
+        deck.loopAuto(1);
+        deck.play();
+        deck.scratch(1000);
+        render(deck, 24000);
+        CHECK(deck.loopActive.load());
+        CHECK(deck.positionSec() >= deck.loopStartSec.load());
+        CHECK(deck.positionSec() < deck.loopEndSec.load());
+        deck.loadTrack(tone());
+        deck.play();
+        render(deck, 4800);
+        CHECK(std::abs(deck.positionSec() - .1) < 1.1/gvt::kSampleRate);
+    }
+}
 } // namespace
 
 int main()
@@ -252,6 +303,7 @@ int main()
     touches_and_releases_do_not_click_or_leave_a_dc_tail();
     seeking_bounds_and_reloading_do_not_resurrect_old_motion();
     stem_mix_and_pfl_use_the_same_scratch_trajectory();
+    mouse_jog_is_click_free_and_conserves_the_requested_fine_distance();
     std::printf("scratch audio checks: %d failures (%.3fs)\n", failures,
         std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
     return failures ? 1 : 0;

@@ -17,6 +17,7 @@ class MidiEngine : public QObject {
 public:
     MidiEngine(ControlBus* bus, AudioEngine* engine, QObject* parent = nullptr);
     ~MidiEngine();
+    void setControlTarget(ControlBus* bus, AudioEngine* engine);
     void start();                    // begins hot-plug polling
     bool controllerConnected() const;
     QString controllerName() const;  // "" if none

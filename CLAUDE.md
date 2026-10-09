@@ -16,6 +16,16 @@ Rules:
   --test-dir build` and `./build/gravitino --selftest`.
 - Only edit files your task owns (see STATUS.md table) to avoid conflicts.
 
+## Running-app control
+
+Prefer `python3 tools/gravitinoctl.py` over macOS accessibility for saving/loading
+sets, reading live/preparation state, playback controls and diagnostics. Start
+with `ping` / `help`; see `docs/IPC.md` for commands. When investigating a playback
+complaint, capture `diagnostics.save` to a fresh absolute `.json` path before
+changing playback or restarting; it includes the bounded recent event history.
+The local IPC interface does not authorize unrelated musical edits. User
+instructions about preserving or discarding the current queue take precedence.
+
 ## User-data safety: beat grids are not disposable analysis
 
 - Never edit the user's transition recipes, permanent hot cues, saved loops or

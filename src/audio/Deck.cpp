@@ -109,6 +109,10 @@ struct Deck::Impl {
     std::atomic<StemSet*> audioStems { nullptr };// audio-thread view
     std::atomic<unsigned int> activeRenders { 0 };
     std::atomic<double> pendingJogRatio { 0.0 };
+    std::atomic<double> pendingFineFrames { 0.0 };
+    std::atomic<unsigned int> fineJogEpoch { 0 };
+    unsigned int renderedFineJogEpoch = 0;
+    FineJogMotion fineJog;
     std::atomic<bool> scratchActive { false };
     std::atomic<bool> scratchResumePlaying { false };
     std::atomic<double> scratchTargetFrames { 0.0 };
@@ -204,6 +208,10 @@ void Deck::loadTrack(TrackDataPtr track)
     impl_->ownedTrack = std::move(track);
     impl_->positionFrames.store(0.0, std::memory_order_release);
     impl_->pendingJogRatio.store(0.0, std::memory_order_release);
+    impl_->pendingFineFrames.store(0.0, std::memory_order_release);
+    impl_->fineJogEpoch.store(0, std::memory_order_release);
+    impl_->renderedFineJogEpoch = 0;
+    impl_->fineJog.reset();
     impl_->scratchActive.store(false, std::memory_order_release);
     impl_->scratchResumePlaying.store(false, std::memory_order_release);
     impl_->scratchTargetFrames.store(0.0, std::memory_order_release);
@@ -290,6 +298,11 @@ bool Deck::stemsAttached() const
     return impl_->audioStems.load(std::memory_order_acquire) != nullptr;
 }
 
+StemSetPtr Deck::preparedStems() const
+{
+    return impl_->ownedStems;
+}
+
 TrackDataPtr Deck::track() const
 {
     return impl_->ownedTrack;
@@ -339,6 +352,8 @@ bool Deck::previewActive() const
 
 void Deck::stop()
 {
+    impl_->pendingFineFrames.store(0.0, std::memory_order_release);
+    impl_->fineJogEpoch.fetch_add(1, std::memory_order_release);
     impl_->scratchResumePlaying.store(false, std::memory_order_release);
     playing.store(false, std::memory_order_release);
 }
@@ -633,9 +648,8 @@ void Deck::scratch(double ticks)
     const double deltaFrames = std::clamp(ticks, -maxTicks, maxTicks) *
                                kPlatterScratchSecondsPerTick * kSampleRate;
 
-    // Keep the direct positional fallback for synthetic/UI callers that do
-    // not have a separate touch gesture. The FLX4 path always brackets wheel
-    // movement with beginScratch()/endScratch() and therefore renders audio.
+    // Untouched/UI input bends running transport continuously. Paused decks
+    // retain exact silent positioning; hardware touch still uses vinyl DSP.
     const double trackEndFrame = static_cast<double>(trackFrames);
     double lowerFrame = 0.0;
     double upperFrame = std::nextafter(trackEndFrame, 0.0);
@@ -661,6 +675,17 @@ void Deck::scratch(double ticks)
     }
 
     const bool scratching = impl_->scratchActive.load(std::memory_order_acquire);
+    if (!scratching && playing.load(std::memory_order_acquire)) {
+        const double position = impl_->positionFrames.load(std::memory_order_acquire);
+        double pending = impl_->pendingFineFrames.load(std::memory_order_relaxed);
+        double desired;
+        do {
+            desired = std::clamp(position + pending + deltaFrames,
+                                 lowerFrame, upperFrame) - position;
+        } while (!impl_->pendingFineFrames.compare_exchange_weak(
+            pending, desired, std::memory_order_release, std::memory_order_relaxed));
+        return;
+    }
     auto& destination = scratching ? impl_->scratchTargetFrames
                                    : impl_->positionFrames;
     double current = destination.load(std::memory_order_acquire);
@@ -679,6 +704,8 @@ void Deck::beginScratch()
         return;
     if (impl_->scratchActive.load(std::memory_order_acquire))
         return;
+    impl_->pendingFineFrames.store(0.0, std::memory_order_release);
+    impl_->fineJogEpoch.fetch_add(1, std::memory_order_release);
 
     impl_->scratchTargetFrames.store(
         impl_->positionFrames.load(std::memory_order_acquire),
@@ -1023,6 +1050,12 @@ void Deck::render(float* out, int frames, float* preFaderOut)
     double wrappedFrames = 0.0;
 
     if (renderTrack) {
+        const auto fineEpoch = impl_->fineJogEpoch.load(std::memory_order_acquire);
+        if (fineEpoch != impl_->renderedFineJogEpoch) {
+            impl_->fineJog.reset();
+            impl_->renderedFineJogEpoch = fineEpoch;
+        }
+        impl_->fineJog.add(impl_->pendingFineFrames.exchange(0.0, std::memory_order_acq_rel));
         if (scratching) {
             const auto epoch = impl_->scratchEpoch.load(std::memory_order_acquire);
             if (!impl_->wasScratching || epoch != impl_->renderedScratchEpoch ||
@@ -1139,8 +1172,12 @@ void Deck::render(float* out, int frames, float* preFaderOut)
         const bool keyLockEnabled =
             preservePitch.load(std::memory_order_relaxed) && !scratching;
         if (keyLockEnabled) {
-            const double playbackRatio =
+            const double baseRatio =
                 std::clamp(ratio + impl_->jogRatio, 0.01, 4.0);
+            double fineFrames = 0.0;
+            for (int frame = 0; frame < frames; ++frame)
+                fineFrames += impl_->fineJog.advance(baseRatio);
+            const double playbackRatio = baseRatio + fineFrames / frames;
             const bool positionDiscontinuity =
                 !impl_->keyLockPrimed ||
                 std::fabs(startPosition - impl_->keyExpectedPositionFrames) >
@@ -1260,7 +1297,7 @@ void Deck::render(float* out, int frames, float* preFaderOut)
                             static_cast<float>(inputGain);
                     const double playbackRatio =
                         std::clamp(ratio + impl_->jogRatio, 0.01, 4.0);
-                    position += playbackRatio;
+                    position += playbackRatio + impl_->fineJog.advance(playbackRatio);
                     wrapLoopPosition();
                     impl_->jogRatio *= kJogDecayPerFrame;
                     if (std::abs(impl_->jogRatio) < 1.0e-8)
@@ -1368,6 +1405,8 @@ void Deck::seekSec(double sec)
 {
     if (!std::isfinite(sec))
         return;
+    impl_->pendingFineFrames.store(0.0, std::memory_order_release);
+    impl_->fineJogEpoch.fetch_add(1, std::memory_order_release);
 
     const int64_t frames =
         impl_->trackFrameCount.load(std::memory_order_acquire);

@@ -5,6 +5,15 @@
 #include <cmath>
 
 namespace gvt {
+bool tonePlayNeedsVocalStems(const std::optional<TonePlayPattern> &p) {
+    return p && p->enabled && (p->vocalsOnly ||
+        (p->sustain && p->sustain->enabled && p->sustain->continueVocalFromBeat.has_value()));
+}
+double tonePlaySustainPitch(const TonePlaySustain &hold, double elapsedBeats) {
+    if (!hold.pitchGlide) return hold.pitch;
+    return hold.pitch + (hold.pitchGlide->toPitch - hold.pitch) *
+        std::clamp((elapsedBeats - hold.pitchGlide->delay) / hold.pitchGlide->duration, 0.0, 1.0);
+}
 double tonePlayEndBeat(const TonePlayPattern &pattern) {
     double end = 0;
     for (const auto &note : pattern.notes)
@@ -59,6 +68,19 @@ bool validateTonePlay(const TonePlayPattern &p, QString *error) {
             return fail("Background sustain needs a vowel region inside the slice, duration "
                         "1/64–256 beats, level 0–1, pitch within two octaves of root, "
                         "crossfade 1–100 ms and attack/release 1–2000 ms.");
+        if (s.pitchGlide) {
+            const auto &g = *s.pitchGlide;
+            if (!std::isfinite(g.duration) || !std::isfinite(g.delay) || g.delay < 0 ||
+                g.duration < 1.0 / 64 || g.delay + g.duration > s.duration ||
+                g.toPitch < 24 || g.toPitch > 96 || std::abs(g.toPitch - p.rootNote) > 24)
+                return fail("Hold pitch glide needs a nonnegative delay and duration of at least 1/64 beat, both fitting inside the hold, "
+                            "and a target note within two octaves of the root.");
+        }
+        if (s.continueVocalFromBeat &&
+            (!std::isfinite(*s.continueVocalFromBeat) ||
+             *s.continueVocalFromBeat < p.sourceStartBeat ||
+             *s.continueVocalFromBeat >= s.loopEndBeat || s.pitch != p.rootNote))
+            return fail("Vocal continuation must begin inside the slice, before vowel OUT, at the native/root pitch.");
     }
     std::vector<std::pair<double, int>> edges;
     for (const auto &n : p.notes) {
@@ -107,6 +129,12 @@ bool parseTonePlay(const QJsonValue &value, std::optional<TonePlayPattern> &resu
     p.rootNote = o.value("root_note").toInt();
     p.gain = o.value("gain").toDouble();
     p.replaceOutgoing = o.value("replace_outgoing").toBool();
+    if (o.contains("source_stem")) {
+        if (!o.value("source_stem").isString()) return fail();
+        const auto stem = o.take("source_stem").toString();
+        if (stem != "full_mix" && stem != "vocals") return fail();
+        p.vocalsOnly = stem == "vocals";
+    }
     if (o.contains("effects")) {
         if (!o.value("effects").isObject()) return fail();
         auto e = o.value("effects").toObject();
@@ -142,6 +170,23 @@ bool parseTonePlay(const QJsonValue &value, std::optional<TonePlayPattern> &resu
         hold.crossfadeMs = s.take("crossfade_ms").toDouble();
         hold.attackMs = s.take("attack_ms").toDouble();
         hold.releaseMs = s.take("release_ms").toDouble();
+        if (s.contains("continue_vocal_from_beat")) {
+            if (!s.value("continue_vocal_from_beat").isDouble()) return fail();
+            hold.continueVocalFromBeat = s.take("continue_vocal_from_beat").toDouble();
+        }
+        if (s.contains("pitch_glide")) {
+            if (!s.value("pitch_glide").isObject()) return fail();
+            auto g = s.take("pitch_glide").toObject();
+            if (!g.value("to_pitch").isDouble() || !g.value("duration_beats").isDouble() ||
+                g.value("to_pitch").toDouble() != g.value("to_pitch").toInt(-1)) return fail();
+            TonePlayPitchGlide glide;
+            glide.toPitch = g.take("to_pitch").toInt();
+            glide.duration = g.take("duration_beats").toDouble();
+            if (g.contains("delay_beats") && !g.value("delay_beats").isDouble()) return fail();
+            glide.delay = g.take("delay_beats").toDouble(0);
+            glide.extraYaml = g;
+            hold.pitchGlide = glide;
+        }
         hold.extraYaml = s;
         p.sustain = hold;
     }
@@ -181,6 +226,8 @@ QJsonObject serializeTonePlay(const TonePlayPattern &p) {
     o["root_note"] = p.rootNote;
     o["gain"] = p.gain;
     o["replace_outgoing"] = p.replaceOutgoing;
+    if (p.vocalsOnly) o["source_stem"] = "vocals";
+    else o.remove("source_stem");
     QJsonArray notes;
     for (const auto &n : p.notes) {
         auto v = n.extraYaml;
@@ -204,6 +251,16 @@ QJsonObject serializeTonePlay(const TonePlayPattern &p) {
         hold["crossfade_ms"] = s.crossfadeMs;
         hold["attack_ms"] = s.attackMs;
         hold["release_ms"] = s.releaseMs;
+        if (s.continueVocalFromBeat) hold["continue_vocal_from_beat"] = *s.continueVocalFromBeat;
+        else hold.remove("continue_vocal_from_beat");
+        if (s.pitchGlide) {
+            auto glide = s.pitchGlide->extraYaml;
+            glide["to_pitch"] = s.pitchGlide->toPitch;
+            glide["duration_beats"] = s.pitchGlide->duration;
+            if (s.pitchGlide->delay != 0) glide["delay_beats"] = s.pitchGlide->delay;
+            else glide.remove("delay_beats");
+            hold["pitch_glide"] = glide;
+        } else hold.remove("pitch_glide");
         o["sustain"] = hold;
     } else o.remove("sustain");
     if (p.effects) {

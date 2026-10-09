@@ -36,6 +36,8 @@ public:
     // True if the four stem WAVs are already cached for this track
     // (decode-only path — cheap, no demucs run).
     bool hasCached(const TrackData& t) const;
+    // Queued jobs hold source paths, so library moves must wait for them too.
+    bool hasPendingJobs() const { return busy_ || !queue_.isEmpty(); }
 
 signals:
     void progress(QString fingerprint, QString stage);

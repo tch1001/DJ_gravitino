@@ -3,12 +3,16 @@
 #pragma once
 
 #include <QMainWindow>
+#include <QSet>
 #include <QPointer>
+#include <QImage>
+#include <map>
 #include <functional>
 #include <memory>
 #include "../analysis/TrackData.h"
 #include "../transitions/Transition.h"
 #include "../transitions/TransitionTransportTrace.h"
+#include "../transitions/TransitionEventSummary.h"
 
 class QAction;
 class QCheckBox;
@@ -95,15 +99,16 @@ protected:
     void mouseDoubleClickEvent(QMouseEvent*) override;
 
 private:
-    struct Lane { Role role; ControlId control; };
+    struct Lane { Role role; ControlId control; double maximum; };
     enum class DragDefinition { None, Cue, LoopStart, LoopEnd, Label };
     std::vector<Lane> lanes() const;
     void updateCanvasSize();
     double beatAtX(double x, Qt::KeyboardModifiers modifiers) const;
-    double valueAtY(ControlId control, double y, int laneTop) const;
-    double normalizedValue(ControlId control, double value) const;
+    double valueAtY(const Lane& lane, double y, int laneTop) const;
+    double normalizedValue(const Lane& lane, double value) const;
     int eventAt(const QPointF& point) const;
     int laneAtY(double y) const;
+    int audioLaneCount() const;
     QRect waveformRect(int roleIndex) const;
     QRect actionRect() const;
     QRect automationRect(int laneIndex) const;
@@ -118,6 +123,7 @@ private:
     TransitionEditorDocument* document_ = nullptr;
     TrackDataPtr outgoing_;
     TrackDataPtr incoming_;
+    std::array<std::map<int, QImage>, 2> waveformTiles_;
     double pixelsPerBeat_ = 28.0;
     double snapBeats_ = 0.25;
     double playheadBeat_ = 0.0;
@@ -243,6 +249,7 @@ private:
     std::unique_ptr<Preview> preview_;
     TrackDataPtr outgoing_;
     TrackDataPtr incoming_;
+    QSet<QString> cachedStemRequests_;
     StemSetPtr outgoingStems_;
     StemSetPtr incomingStems_;
     QString sourcePath_;
@@ -255,6 +262,7 @@ private:
     bool requiresSaveAs_ = false;
     bool refreshing_ = false;
     int selectedEvent_ = -1;
+    std::vector<HumanTransitionAction> humanActions_;
 
     TransitionTimelineView* timeline_ = nullptr;
     TonePlayEditor* toneEditor_ = nullptr;

@@ -8,8 +8,11 @@
 #include "transitions/TransitionPlayerExt.h"
 #include "ui/LibraryWidget.h"
 #include "ui/DeckWidget.h"
+#include "ui/DetailWaveformView.h"
+#include "SetRenderFixtures.h"
 #include "ui/Flx4TutorialWidget.h"
 #include "ui/MainWindow.h"
+#include "transitions/LiveSetSession.h"
 #include "ui/MixerWidget.h"
 #include "ui/TransitionEditor.h"
 #include "ui/TransitionFieldsEditor.h"
@@ -24,6 +27,7 @@
 #include <QComboBox>
 #include <QDoubleSpinBox>
 #include <QEventLoop>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QImage>
 #include <QJsonDocument>
@@ -48,6 +52,7 @@
 #include <QTabWidget>
 #include <QTemporaryDir>
 #include <QTimer>
+#include <QThread>
 #include <QToolButton>
 #include <QTreeWidget>
 #include <QUndoStack>
@@ -244,6 +249,27 @@ void checkPrimeRetries(QApplication& app)
         CHECK(list && list->item(0)->text().contains(external.name));
     }
     qputenv("GRAVITINO_TRANSITIONS_DIR", originalDirectory);
+}
+
+void checkBeatSyncButtons(QApplication& app)
+{
+    using namespace gvt;
+    ControlBus bus; AudioEngine engine(&bus);
+    for(int i=0;i<2;++i) {
+        auto track=makeTrack(QStringLiteral("Sync fixture"),{});
+        track->bpm=i ? 113.765432109:127.987654321;
+        engine.deck(i).loadTrack(track);
+    }
+    for(int i=0;i<2;++i) {
+        DeckWidget widget(i,&bus,&engine);
+        widget.resize(600,350); widget.show(); app.processEvents();
+        auto* button=widget.findChild<QPushButton*>(QStringLiteral("deck%1BeatSyncButton").arg(i));
+        CHECK(button && button->isVisible());
+        engine.deck(i).tempoRatio.store(.9);
+        engine.deck(1-i).tempoRatio.store(1.03456789);
+        if(button) button->click();
+        CHECK(std::abs(engine.deck(i).effectiveBpm()-engine.deck(1-i).effectiveBpm())<1e-10);
+    }
 }
 
 void checkCustomBankSwitching(QApplication& app)
@@ -651,6 +677,17 @@ void tone_workspace_edits_notes_without_touching_automation_or_original_files(QA
     workspace->setCurrentWidget(tone);enabled->setChecked(true);app.processEvents();
     CHECK(doc->file().tonePlay && !replace->isChecked());
     CHECK(doc->file().tonePlay->notes.size()==1);
+    auto* toneVolume = editor.findChild<QSlider*>("toneVolumeFader");
+    CHECK(toneVolume);
+    if (toneVolume) {
+        const double originalGain = doc->file().tonePlay->gain;
+        toneVolume->setValue(25);
+        CHECK(std::abs(doc->file().tonePlay->gain - .25) < 1e-9);
+        doc->undoStack()->undo();
+        CHECK(std::abs(doc->file().tonePlay->gain - originalGain) < 1e-9);
+        CHECK(toneVolume->value() == qRound(originalGain * 100));
+    }
+
     auto* viewport=roll->viewport();
     const int initialY=roll->verticalScrollBar()->value();
     QWheelEvent vertical(QPointF(300,100),QPointF(viewport->mapToGlobal(QPoint(300,100))),
@@ -692,6 +729,14 @@ void tone_workspace_edits_notes_without_touching_automation_or_original_files(QA
     CHECK(doc->file().events.size()==1);
     doc->undoStack()->undo();CHECK(doc->file().tonePlay->notes.size()==2);
     doc->mutate("Piano-only recipe",[](GvtFile& f){f.events.clear();});
+    auto* vocalsOnly=editor.findChild<QCheckBox*>("toneVocalsOnly");
+    CHECK(vocalsOnly);
+    if (vocalsOnly) {
+        vocalsOnly->setChecked(true);
+        CHECK(doc->file().tonePlay->vocalsOnly);
+        CHECK(doc->file().requirements.contains("tone-play-stem-source.v1"));
+        doc->undoStack()->undo(); CHECK(!doc->file().tonePlay->vocalsOnly);
+    }
     CHECK(doc->validationErrors().isEmpty());
     timeline->setPlayheadBeat(5);
     QMetaObject::invokeMethod(tone,"auditionRequested",Qt::DirectConnection,Q_ARG(int,60));
@@ -747,11 +792,52 @@ void tone_workspace_edits_notes_without_touching_automation_or_original_files(QA
         }
         doc->undoStack()->undo(); CHECK(doc->file().tonePlay->sustain->duration != 8);
         doc->undoStack()->redo(); CHECK(doc->file().tonePlay->sustain->duration == 8);
+        auto* continuation = editor.findChild<QCheckBox*>("toneContinueVocal");
+        auto* continuationBeat = editor.findChild<QDoubleSpinBox*>("toneContinueVocalBeat");
+        auto* holdPitch = editor.findChild<QComboBox*>("toneHoldPitch");
+        CHECK(continuation && continuationBeat && holdPitch);
+        if (continuation && continuationBeat && holdPitch) {
+            continuation->setChecked(true);
+            CHECK(doc->file().tonePlay->sustain->continueVocalFromBeat.has_value());
+            CHECK(!holdPitch->isEnabled());
+            CHECK(doc->file().requirements.contains("tone-play-vocal-continuation.v1"));
+            continuationBeat->setValue(doc->file().tonePlay->sourceStartBeat + .01);
+            QMetaObject::invokeMethod(continuationBeat,"editingFinished",Qt::DirectConnection);
+            CHECK(*doc->file().tonePlay->sustain->continueVocalFromBeat == continuationBeat->value());
+            doc->undoStack()->undo();
+            doc->undoStack()->undo();
+            CHECK(!doc->file().tonePlay->sustain->continueVocalFromBeat);
+        }
         previewHold->click(); CHECK(engine.exclusivePreviewActive());
         if(stop)stop->click();
         CHECK(timeline->playheadBeat()==5);
         CHECK(!engine.exclusivePreviewActive());
         CHECK(serializeTonePlay(*doc->file().tonePlay)["notes"] == notes);
+        auto* glide = editor.findChild<QCheckBox*>("toneHoldGlideEnabled");
+        auto* toPitch = editor.findChild<QComboBox*>("toneHoldGlidePitch");
+        auto* glideLength = editor.findChild<QDoubleSpinBox*>("toneHoldGlideDuration");
+        auto* glideDelay = editor.findChild<QDoubleSpinBox*>("toneHoldGlideDelay");
+        CHECK(glide && toPitch && glideLength && glideDelay);
+        if (glide && toPitch && glideLength && glideDelay) {
+            glide->setChecked(true);
+            toPitch->setCurrentIndex(toPitch->findData(67));
+            glideLength->setValue(3);
+            QMetaObject::invokeMethod(glideLength,"editingFinished",Qt::DirectConnection);
+            CHECK(doc->file().tonePlay->sustain->pitchGlide->toPitch == 67);
+            CHECK(doc->file().tonePlay->sustain->pitchGlide->duration == 3);
+            glideDelay->setValue(2);
+            QMetaObject::invokeMethod(glideDelay,"editingFinished",Qt::DirectConnection);
+            CHECK(doc->file().tonePlay->sustain->pitchGlide->delay == 2);
+            CHECK(doc->file().requirements.contains("tone-play-glide-delay.v1"));
+            CHECK(doc->file().requirements.contains("tone-play-glide.v1"));
+            previewHold->click(); CHECK(engine.exclusivePreviewActive());
+            if(stop)stop->click();
+            CHECK(serializeTonePlay(*doc->file().tonePlay)["notes"] == notes);
+            glide->setChecked(false);
+            CHECK(!doc->file().tonePlay->sustain->pitchGlide);
+            doc->undoStack()->undo(); CHECK(doc->file().tonePlay->sustain->pitchGlide.has_value());
+            doc->undoStack()->redo(); CHECK(!doc->file().tonePlay->sustain->pitchGlide);
+        }
     }
     auto* fx = editor.findChild<QCheckBox*>("toneEffectsEnabled");
     auto* reverb = editor.findChild<QDoubleSpinBox*>("toneReverb");
@@ -1228,10 +1314,13 @@ void editor_audio_matches_perform_and_explains_the_two_beat_rulers(QApplication&
     CHECK(engine.exclusivePreviewActive());
     std::array<float, 3072> expected {}, actual {};
     double beat = 0;
-    for (int block = 0; block < 6; ++block) {
+    for (int frame = 0; frame < 1536;) {
         transitionPlayerAdvanceToBeat(&referencePlayer, beat);
-        reference.renderOffline(expected.data() + block * 512, 256);
-        beat += 256.0 / kSampleRate * reference.deck(0).effectiveBpm() / 60.0;
+        const double bpm = reference.deck(0).effectiveBpm();
+        const int frames = transitionRenderFrames(file, beat, bpm, 4, std::min(256, 1536-frame));
+        reference.renderOffline(expected.data() + frame * 2, frames);
+        beat += double(frames) / kSampleRate * bpm / 60.0;
+        frame += frames;
     }
     engine.renderOffline(actual.data(), 1536);
     double maximumError = 0, energy = 0;
@@ -1419,6 +1508,192 @@ void editor_drag_guides_follow_the_marker_not_the_pointer(QApplication& app)
     view.close();
 }
 
+void editor_eq_gestures_stop_at_neutral_and_typed_boosts_are_preserved(QApplication& app)
+{
+    using namespace gvt;
+    ControlBus bus;
+    AudioEngine engine(&bus);
+    TrackLibrary library;
+    TransitionStore store;
+    TransitionRecorder recorder(&bus, &engine);
+    TransitionPlayer player(&bus, &engine);
+    GvtFile original;
+    original.name = "EQ safe editing synthetic fixture";
+    original.from.title = "Synthetic outgoing";
+    original.to.title = "Synthetic incoming";
+    original.from.bpm = original.to.bpm = original.masterBpm = 120;
+    original.from.durationSec = original.to.durationSec = 16;
+    original.endBeat = 16;
+    original.events = {{2, Role::FromDeck, ControlId::EqLow, 0.25, Curve::Step},
+                       {8, Role::FromDeck, ControlId::EqLow, 0.5, Curve::Linear}};
+    QString error;
+    const QString path = store.save(original, &error);
+    CHECK(!path.isEmpty());
+    CHECK(loadTransitionFile(path, original, &error));
+    const auto sourceBytes = [&] {
+        QFile source(path);
+        CHECK(source.open(QIODevice::ReadOnly));
+        return source.readAll();
+    };
+    const QByteArray before = sourceBytes();
+    TransitionEditorWindow editor(&engine, &library, &store, &recorder, &player);
+    editor.openTransition(original);
+    editor.resize(1100, 760);
+    app.processEvents();
+    auto* document = editor.findChild<TransitionEditorDocument*>();
+    auto* table = editor.findChild<QTableWidget*>("transitionEditorEvents");
+    auto* control = editor.findChild<QComboBox*>("transitionEditorEventControl");
+    auto* value = editor.findChild<QDoubleSpinBox*>("transitionEditorEventValue");
+    auto* timeline = editor.findChild<TransitionTimelineView*>();
+    auto* automatic = editor.findChild<QCheckBox*>("transitionEditorAutoApplyEvent");
+    CHECK(document && table && control && value && timeline && automatic);
+    if (!document || !table || !control || !value || !timeline || !automatic) return;
+    CHECK(automatic->isChecked());
+    timeline->setSnapBeats(0);
+    const auto mouse = [&](QEvent::Type type, double beat, int y) {
+        const QPoint point(qRound(104 + beat * timeline->pixelsPerBeat()), y);
+        sendMouse(timeline, type, point, timeline->mapToGlobal(point),
+                  type == QEvent::MouseMove ? Qt::NoButton : Qt::LeftButton,
+                  type == QEvent::MouseButtonRelease ? Qt::NoButton : Qt::LeftButton);
+    };
+    const auto typeValue = [&](const QString& text) {
+        auto* input = value->findChild<QLineEdit*>();
+        CHECK(input);
+        if (!input) return;
+        input->setText(text);
+        QKeyEvent enter(QEvent::KeyPress, Qt::Key_Return, Qt::NoModifier);
+        QApplication::sendEvent(value, &enter);
+    };
+    for (Role role : {Role::FromDeck, Role::ToDeck}) {
+        for (ControlId eq : {ControlId::EqLow, ControlId::EqMid, ControlId::EqHigh}) {
+            GvtFile fixture = original;
+            for (auto& event : fixture.events) { event.role = role; event.control = eq; }
+            document->reset(fixture);
+            table->setCurrentCell(1, 0);
+            CHECK(value->value() == 0.5 && value->maximum() == 1);
+            value->stepUp();
+            CHECK(value->value() == 0.5 && !document->isDirty());
+            value->stepDown();
+            CHECK(std::fabs(value->value() - 0.49) < 1e-9);
+            value->stepUp();
+            value->stepUp();
+            CHECK(value->value() == 0.5);
+            QKeyEvent up(QEvent::KeyPress, Qt::Key_Up, Qt::NoModifier);
+            QApplication::sendEvent(value, &up);
+            CHECK(value->value() == 0.5);
+            QWheelEvent wheel(QPointF(5, 5), QPointF(value->mapToGlobal(QPoint(5, 5))),
+                              QPoint(), QPoint(0, 120), Qt::NoButton, Qt::NoModifier,
+                              Qt::NoScrollPhase, false);
+            QApplication::sendEvent(value, &wheel);
+            CHECK(value->value() == 0.5);
+
+            // Explicit text is the opt-in to gain, and normal selection/Undo
+            // must never rewrite it. Partial boosts remain expressible too.
+            typeValue("1.0");
+            CHECK(document->file().events[1].value == 1);
+            table->setCurrentCell(0, 0);
+            table->setCurrentCell(1, 0);
+            CHECK(value->value() == 1);
+            value->stepUp();
+            CHECK(value->value() == 1);
+            document->undoStack()->undo();
+            CHECK(document->file().events[1].value == 0.5);
+            document->undoStack()->redo();
+            CHECK(document->file().events[1].value == 1);
+            typeValue("0.75");
+            CHECK(document->file().events[1].value == 0.75);
+
+            // Normal lanes display 0..0.5: add/drag at the top is neutral.
+            document->reset(fixture);
+            mouse(QEvent::MouseButtonDblClick, 6, 267);
+            CHECK(document->file().events.size() == 3);
+            CHECK(document->file().events[1].value == 0.5);
+            document->undoStack()->undo();
+            mouse(QEvent::MouseButtonPress, 2, 302);
+            mouse(QEvent::MouseMove, 3, 267);
+            mouse(QEvent::MouseButtonRelease, 3, 267);
+            CHECK(document->file().events[0].beat == 3);
+            CHECK(document->file().events[0].value == 0.5);
+
+            // Full-scale authored boosts remain distinct from neutral. Moving
+            // one horizontally preserves gain; a vertical edit is safe again.
+            fixture.events[0].value = 1;
+            document->reset(fixture);
+            mouse(QEvent::MouseButtonPress, 2, 273);
+            mouse(QEvent::MouseMove, 3, 273);
+            mouse(QEvent::MouseButtonRelease, 3, 273);
+            CHECK(document->file().events[0].beat == 3);
+            CHECK(document->file().events[0].value == 1);
+            CHECK(document->file().events[1].value == 0.5);
+            mouse(QEvent::MouseButtonPress, 3, 273);
+            mouse(QEvent::MouseMove, 3, 267);
+            mouse(QEvent::MouseButtonRelease, 3, 267);
+            CHECK(document->file().events[0].value == 0.5);
+            document->reset(fixture);
+            mouse(QEvent::MouseButtonDblClick, 6, 267);
+            CHECK(document->file().events[1].value == 0.5);
+            CHECK(document->file().events[0].value == 1);
+
+            // Converting a full fader/stem event to an EQ event opts into the
+            // safe default, instead of silently retaining an accidental boost.
+            fixture.events[0].control = ControlId::Fader;
+            document->reset(fixture);
+            table->setCurrentCell(0, 0);
+            control->setCurrentIndex(control->findData(static_cast<int>(eq)));
+            CHECK(document->file().events[0].value == 0.5);
+            CHECK(document->file().events[0].control == eq);
+        }
+
+        // Both fixed LOW and assignable MID/HIGH automation controls peak at
+        // neutral, while unrelated controls still reach their full range.
+        const auto checkSlider = [&](QSlider* slider, ControlId id, double expected) {
+            CHECK(slider);
+            if (!slider) return;
+            document->reset(original);
+            timeline->setPlayheadBeat(4);
+            slider->setValue(slider->maximum());
+            QMetaObject::invokeMethod(slider, "sliderReleased", Qt::DirectConnection);
+            const auto found = std::find_if(document->file().events.begin(),
+                document->file().events.end(), [=](const GvtEvent& event) {
+                    return event.beat == 4 && event.role == role && event.control == id;
+                });
+            CHECK(found != document->file().events.end());
+            if (found != document->file().events.end()) CHECK(found->value == expected);
+        };
+        checkSlider(editor.findChild<QSlider*>(QStringLiteral("transitionEditorSlider_%1_%2")
+            .arg(static_cast<int>(role)).arg(static_cast<int>(ControlId::EqLow))), ControlId::EqLow, .5);
+        auto* selector = editor.findChild<QComboBox*>(QStringLiteral("transitionEditorAssignableControl_%1")
+            .arg(static_cast<int>(role)));
+        auto* slider = editor.findChild<QSlider*>(QStringLiteral("transitionEditorAssignableSlider_%1")
+            .arg(static_cast<int>(role)));
+        CHECK(selector);
+        if (selector) {
+            for (ControlId id : {ControlId::EqMid, ControlId::EqHigh, ControlId::FxWet, ControlId::StemVocals}) {
+                selector->setCurrentIndex(selector->findData(static_cast<int>(id)));
+                checkSlider(slider, id, id == ControlId::EqMid || id == ControlId::EqHigh ? .5 : 1);
+            }
+        }
+    }
+    for (ControlId id : {ControlId::Fader, ControlId::Filter, ControlId::FxWet, ControlId::StemVocals}) {
+        auto fixture = original;
+        for (auto& event : fixture.events) event.control = id;
+        document->reset(fixture);
+        table->setCurrentCell(1, 0);
+        value->stepUp();
+        CHECK(document->file().events[1].value == 1);
+        mouse(QEvent::MouseButtonDblClick, 6, 267);
+        CHECK(document->file().events[1].value == 1);
+    }
+    document->reset(original);
+    table->setCurrentCell(1, 0);
+    app.processEvents();
+    const auto screenshot = qgetenv("GRAVITINO_EQ_SCREENSHOT");
+    if (!screenshot.isEmpty()) CHECK(editor.grab().save(QString::fromUtf8(screenshot)));
+    CHECK(sourceBytes() == before);
+    CHECK(!document->isDirty());
+    editor.close();
+}
+
 int main(int argc, char** argv)
 {
     qputenv("QT_QPA_PLATFORM", QByteArrayLiteral("offscreen"));
@@ -1434,6 +1709,7 @@ int main(int argc, char** argv)
             (settingsDirectory.path() + QStringLiteral("/transitions"))
                 .toUtf8());
 
+    checkBeatSyncButtons(app);
     checkCustomBankSwitching(app);
     custom_stem_echo_records_every_action_and_restores_without_touching_song_cues(app);
     tone_slices_zoom_without_edits_and_note_ranges_copy_with_short_gates(app);
@@ -1448,6 +1724,7 @@ int main(int argc, char** argv)
         editor_audio_matches_perform_and_explains_the_two_beat_rulers(app, true);
         tone_workspace_edits_notes_without_touching_automation_or_original_files(app);
         editor_event_types_and_auto_apply_keep_the_selected_action(app);
+        editor_eq_gestures_stop_at_neutral_and_typed_boosts_are_preserved(app);
         live_reload_preserves_unsaved_edits_and_running_preview(app);
         qputenv("GRAVITINO_TRANSITIONS_DIR", previousDirectory);
     }
@@ -1553,13 +1830,72 @@ int main(int argc, char** argv)
     {
         gvt::MainWindow window(&bus, &engine, &library, &store,
                                &transitionRecorder, &transitionPlayer, &midi);
+        auto* workspace=window.findChild<QComboBox*>("deckWorkspace");
+        auto* live=window.findChild<gvt::LiveSetSession*>();
+        CHECK(workspace && live);
+        if(workspace && live) {
+            const auto prepPosition=engine.deck(0).positionSec();
+            bus.dispatch({0,gvt::ControlId::Fader,.71},gvt::Origin::Ui);
+            live->liveEngine()->deck(0).loadTrack(makeTrack("Live only","live-only"));
+            live->liveBus()->dispatch({0,gvt::ControlId::Fader,.23},gvt::Origin::System);
+            live->liveEngine()->deck(0).seekSec(3);
+            workspace->setCurrentIndex(1); app.processEvents();
+            CHECK(midi.pendingTakeovers().empty()); // no physical controller, no pickup gate
+            CHECK(window.findChild<gvt::DeckWidget*>("liveDeckWidget0"));
+            CHECK(engine.deck(0).positionSec()==prepPosition);
+            CHECK(std::abs(engine.deck(0).fader.load()-.71)<.001);
+            workspace->setCurrentIndex(0); app.processEvents();
+            CHECK(live->liveEngine()->deck(0).positionSec()==3);
+            CHECK(std::abs(live->liveEngine()->deck(0).fader.load()-.23)<.001);
+            // A real queued recipe projects the same human/annotated cues onto
+            // the live overview and detailed waveforms, independently of prep.
+            QTemporaryDir liveDirectory;
+            auto queued=setFixtureRequest(liveDirectory.path()); queued.transitions.resize(1);
+            queued.transitions[0].cues.push_back({1.0,"Live cue fixture"});
+            QString liveError;
+            CHECK(live->start(queued,&liveError));
+            QElapsedTimer deadline; deadline.start();
+            while(live->status().contains("Loading") && deadline.elapsed()<5000) {
+                app.processEvents(); QThread::msleep(1);
+            }
+            CHECK(live->currentTransition());
+            const auto projected=gvt::TransitionPanel::waveformCues(queued.transitions[0],
+                {live->transitionTrack(0),live->transitionTrack(1)},0);
+            CHECK(projected[0].labels.join(" ").contains("Live cue fixture"));
+            CHECK(projected[1].labels.join(" ").contains("Live cue fixture"));
+            CHECK(projected[0].seconds.contains(4.5));
+            CHECK(projected[1].seconds.contains(1.5));
+            workspace->setCurrentIndex(1); window.resize(1200,720); window.show(); app.processEvents();
+            live->liveEngine()->deck(0).seekSec(3.5);
+            auto* liveWave=window.findChild<gvt::DetailWaveformView*>("live_detailWaveformView");
+            auto* liveDeck=window.findChild<gvt::DeckWidget*>("liveDeckWidget0");
+            auto* overview=liveDeck->findChild<gvt::WaveformView*>();
+            CHECK(liveWave && overview);
+            CHECK(window.findChild<QLabel*>("liveTransitionStatus")->text().contains("Transition at beat"));
+            if(liveWave && overview) {
+                live->transitionMarkersChanged();
+                const auto detailWithCues=liveWave->grab().toImage();
+                const auto overviewWithCues=overview->grab().toImage();
+                liveWave->setTransitionEntry(0,-1); liveWave->setTransitionCues(0,{},{});
+                liveDeck->setTransitionEntry(-1); liveDeck->setTransitionCues({},{});
+                CHECK(liveWave->grab().toImage()!=detailWithCues);
+                CHECK(overview->grab().toImage()!=overviewWithCues);
+                live->transitionMarkersChanged();
+                CHECK(liveWave->grab().toImage()==detailWithCues);
+                CHECK(overview->grab().toImage()==overviewWithCues);
+            }
+            live->stop(); CHECK(live->leave(&liveError));
+            CHECK(window.findChild<QLabel*>("liveTransitionStatus")->text().isEmpty());
+            workspace->setCurrentIndex(0); app.processEvents();
+            CHECK(engine.deck(0).positionSec()==prepPosition);
+        }
         auto* libraryToggle = window.findChild<QPushButton*>(
             QStringLiteral("libraryVisibilityToggle"));
         CHECK(libraryToggle != nullptr);
         CHECK(libraryToggle && window.statusBar()->isAncestorOf(libraryToggle));
         CHECK(window.findChild<QPushButton*>(
                   QStringLiteral("masterRecordButton")) == nullptr);
-        auto* libraryPanel = window.findChild<gvt::LibraryWidget*>();
+        auto* libraryPanel = window.findChild<gvt::LibraryWidget*>("libraryWidget");
         auto* crateTree = window.findChild<QTreeWidget*>(
             QStringLiteral("libraryCrateTree"));
         auto* trackTable = window.findChild<QTableView*>(
@@ -1579,6 +1915,8 @@ int main(int argc, char** argv)
         window.resize(1200, 720);
         window.show();
         app.processEvents();
+        auto* prepDeck=window.findChild<gvt::DeckWidget*>("deckWidget0");
+        CHECK(prepDeck && prepDeck->height()>=prepDeck->minimumSizeHint().height());
         CHECK(libraryPanel != nullptr);
         CHECK(crateTree != nullptr);
         CHECK(recommendedFilter != nullptr);
@@ -1618,6 +1956,7 @@ int main(int argc, char** argv)
         // WET is on each deck, unlike the EQ/fader controls in the mixer.
         // Unfreezing must make its pending hardware pickup visible there.
         for (auto* deckWidget : window.findChildren<gvt::DeckWidget*>()) {
+            if(deckWidget->objectName().startsWith("live")) continue;
             QWidget* wet = deckWidget->controlWidget(gvt::ControlId::FxWet);
             CHECK(wet != nullptr);
             QWidget* pickup = wet ? wet->findChild<QWidget*>(
@@ -1897,7 +2236,7 @@ int main(int argc, char** argv)
                 });
         };
         auto* typedDeckPanel = qobject_cast<gvt::DeckWidget*>(deckPanel);
-        auto* mixerPanel = window.findChild<gvt::MixerWidget*>();
+        auto* mixerPanel = window.findChild<gvt::MixerWidget*>("mixerWidget");
         CHECK(typedDeckPanel != nullptr);
         CHECK(mixerPanel != nullptr);
         CHECK(typedDeckPanel && hasSetupTarget(
@@ -2041,8 +2380,7 @@ int main(int argc, char** argv)
             CHECK(lastMousePlatterValue < 0.69);
             const double playingAdjustment =
                 engine.deck(0).positionSec() - 1.0;
-            CHECK(playingAdjustment > 0.0065);
-            CHECK(playingAdjustment < 0.0071);
+            CHECK(std::fabs(playingAdjustment) < 1e-9); // queued, never a seek
             CHECK(engine.deck(0).playing.load());
 
             sendMouse(wheel, QEvent::MouseMove, center,
@@ -2056,8 +2394,7 @@ int main(int argc, char** argv)
                       Qt::LeftButton);
             CHECK(lastMousePlatterValue < -0.67);
             CHECK(lastMousePlatterValue > -0.69);
-            CHECK(engine.deck(0).positionSec() > 0.993);
-            CHECK(engine.deck(0).positionSec() < 0.994);
+            CHECK(std::fabs(engine.deck(0).positionSec() - 1.0) < 1e-9);
             CHECK(deckPanel && QMetaObject::invokeMethod(
                   deckPanel, "refresh", Qt::DirectConnection));
             const double expectedRotation =
@@ -2068,6 +2405,7 @@ int main(int argc, char** argv)
             engine.renderOffline(scratchAudio, 512);
             CHECK(engine.deck(0).positionSec() >
                   0.993 + 512.0 / gvt::kSampleRate);
+            CHECK(engine.deck(0).positionSec() < 1.0 + 512.0 / gvt::kSampleRate);
             sendMouse(wheel, QEvent::MouseButtonRelease, topRight,
                       wheel->mapToGlobal(topRight), Qt::LeftButton,
                       Qt::NoButton);

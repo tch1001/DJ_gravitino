@@ -33,4 +33,24 @@ double transitionEngineValue(AudioEngine& engine, int outgoingDeck,
 void copyTransitionPlaybackContext(AudioEngine& source, int sourceOutgoing,
                                    ControlBus& targetBus, AudioEngine& target);
 
+// Immutable role-space handoff to private render workers. Capture on the
+// source's owning thread; apply only on the destination's owning thread.
+struct TransitionPlaybackContext {
+    std::vector<ControlEvent> controls;
+    struct DeckContext {
+        bool keyLock = false, loopActive = false;
+        double cue = -1, loopStart = -1, loopEnd = -1;
+    };
+    std::array<DeckContext, 2> decks;
+};
+TransitionPlaybackContext captureTransitionPlaybackContext(AudioEngine& source,
+                                                           int sourceOutgoing);
+void applyTransitionPlaybackContext(const TransitionPlaybackContext& context,
+                                    ControlBus& bus, AudioEngine& target);
+
+// Split offline/private-render blocks at the next authored executable action
+// or end/cursor, so a delayed GUI tick cannot determine a launch's timing.
+int transitionRenderFrames(const GvtFile& file, double beat, double bpm,
+                           double limit, int maximumFrames);
+
 } // namespace gvt

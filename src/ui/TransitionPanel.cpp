@@ -75,6 +75,7 @@ bool transitionControlUsesStems(ControlId control)
 bool transitionRoleUsesStems(const GvtFile& file, Role role)
 {
     if (role != Role::FromDeck && role != Role::ToDeck) return false;
+    if (role == Role::FromDeck && tonePlayNeedsVocalStems(file.tonePlay)) return true;
     const GvtInitialState& initial = role == Role::FromDeck
                                          ? file.initialFrom : file.initialTo;
     if (file.initialComplete && transitionInitialStateUsesStems(initial))
@@ -960,35 +961,44 @@ void TransitionPanel::announceSelectedEventMarker()
 void TransitionPanel::announceAllHumanCueMarkers(const Match& match)
 {
     if (!match.file) return;
-    const GvtFile& file = *match.file;
+    const auto cues = waveformCues(*match.file,
+        {engine_->deck(0).track(), engine_->deck(1).track()}, match.fromDeck);
+    for (int deck = 0; deck < kNumDecks; ++deck)
+        emit cueMarkersChanged(deck, cues[deck].seconds, cues[deck].labels);
+}
+
+std::array<TransitionPanel::WaveformCues, 2> TransitionPanel::waveformCues(
+    const GvtFile& file, const std::array<TrackDataPtr, 2>& tracks, int fromDeck)
+{
+    std::array<WaveformCues, 2> result;
     using Marker = std::pair<double, QString>;
     std::array<std::vector<Marker>, kNumDecks> markers;
 
-    const auto append = [this, &file, &match, &markers](
+    const auto append = [&file, &tracks, fromDeck, &markers](
                             int deck, double relativeBeat,
                             const QString& label) {
         if (deck < 0 || deck >= kNumDecks || label.isEmpty()) return;
-        const TrackDataPtr track = engine_->deck(deck).track();
+        const TrackDataPtr track = tracks[deck];
         if (!track) return;
-        const double anchor = deck == match.fromDeck
+        const double anchor = deck == fromDeck
                                   ? file.anchorFromBeat : file.anchorToBeat;
         markers[static_cast<std::size_t>(deck)].emplace_back(
             transitionSecAtBeat(file, *track, anchor + relativeBeat), label);
     };
-    const auto appendAction = [this, &append, &match, &file](
+    const auto appendAction = [&append, fromDeck, &file](
                                   const HumanTransitionAction& action) {
         const QString label = humanActionText(file, action);
         if (action.role == Role::FromDeck)
-            append(match.fromDeck, action.startBeat, label);
+            append(fromDeck, action.startBeat, label);
         else if (action.role == Role::ToDeck)
-            append(1 - match.fromDeck, action.startBeat, label);
+            append(1 - fromDeck, action.startBeat, label);
         else {
             append(0, action.startBeat, label);
             append(1, action.startBeat, label);
         }
     };
 
-    for (const HumanTransitionRow& row : humanPreviewRows_) {
+    for (const HumanTransitionRow& row : humanTransitionRows(file)) {
         if (row.outgoing) appendAction(*row.outgoing);
         if (row.incoming) appendAction(*row.incoming);
         if (row.shared) appendAction(*row.shared);
@@ -1018,8 +1028,9 @@ void TransitionPanel::announceAllHumanCueMarkers(const Match& match)
             seconds.append(second);
             labels.append(label);
         }
-        emit cueMarkersChanged(deck, seconds, labels);
+        result[deck] = {seconds, labels};
     }
+    return result;
 }
 
 QString TransitionPanel::automaticCueLabel(const GvtEvent& event) const
@@ -1314,9 +1325,9 @@ QString TransitionPanel::humanBeatText(
 }
 
 QString TransitionPanel::humanActionText(
-    const GvtFile& file, const HumanTransitionAction& action) const
+    const GvtFile& file, const HumanTransitionAction& action)
 {
-    const auto controlText = [this](ControlId control) {
+    const auto controlText = [](ControlId control) {
         switch (control) {
         case ControlId::Tempo: return tr("tempo");
         case ControlId::Fader: return tr("fader");
@@ -1339,7 +1350,7 @@ QString TransitionPanel::humanActionText(
         }
         }
     };
-    const auto valueText = [this](ControlId control, double value) {
+    const auto valueText = [](ControlId control, double value) {
         if (control == ControlId::Tempo)
             return QStringLiteral("×%1").arg(compactNumber(value, 3));
         if (control == ControlId::BeatJump ||

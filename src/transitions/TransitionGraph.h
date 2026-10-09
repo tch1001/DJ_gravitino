@@ -46,6 +46,10 @@ struct TransitionGraphRoute {
 };
 
 QString transitionGraphEndpointKey(const GvtTrackRef& endpoint);
+// Compare every identity alias, so adding a newer fingerprint doesn't break
+// a match with an older recipe that still shares the same recording evidence.
+bool transitionGraphEndpointsMatch(const GvtTrackRef& left,
+                                   const GvtTrackRef& right);
 double transitionGraphEffectiveEndBeat(const GvtFile& file) noexcept;
 TransitionGraph buildTransitionGraph(const std::vector<GvtFile>& files);
 

@@ -23,7 +23,8 @@ BeatAnalysis analyzeBeatsWithProgress(const float* mono, int64_t frames,
 // Decode supported audio to interleaved stereo f32 at kSampleRate (48 kHz).
 // Returns false and sets *error on failure.
 bool decodeAudioStereo48k(const QString& path, std::vector<float>& pcmOut,
-                          QString* error, const WorkProgress& progress = {});
+                          QString* error, const WorkProgress& progress = {},
+                          int64_t maximumFrames = 0);
 
 // Read title/artist/album via TagLib; title falls back to the filename stem.
 void readTags(const QString& path, QString& title, QString& artist, QString& album,

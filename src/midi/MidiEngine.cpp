@@ -104,7 +104,7 @@ struct MidiEngine::Impl {
             QObject::connect(
                 bus, &ControlBus::eventDispatched, owner,
                 [this](const ControlEvent& event, Origin origin) {
-                    observeEvent(event, origin);
+                    if(currentBus()==bus) observeEvent(event, origin);
                 });
         }
 
@@ -409,7 +409,7 @@ struct MidiEngine::Impl {
             // transition. Forward the physical UI command on the GUI thread
             // instead of publishing it as an audio ControlBus event.
             MidiEngine* const targetOwner = owner;
-            ControlBus* const targetBus = bus;
+            ControlBus* const targetBus = currentBus();
             QMetaObject::invokeMethod(
                 targetOwner,
                 [targetOwner, targetBus, event] {
@@ -446,10 +446,10 @@ struct MidiEngine::Impl {
             // deck stops itself at end-of-track without a bus event, and a
             // stale cache would turn the next Play press into Stop.
             const bool takingOverPreview = engine != nullptr &&
-                engine->deck(event.deck).previewActive();
+                currentEngine()->deck(event.deck).previewActive();
             const bool wasPlaying =
                 engine != nullptr &&
-                engine->deck(event.deck).playing.load(std::memory_order_relaxed);
+                currentEngine()->deck(event.deck).playing.load(std::memory_order_relaxed);
             playing[static_cast<std::size_t>(event.deck)].store(
                 takingOverPreview || !wasPlaying, std::memory_order_relaxed);
             event.id = wasPlaying && !takingOverPreview
@@ -459,7 +459,7 @@ struct MidiEngine::Impl {
         if (event.deck >= 0 && event.deck < 2 &&
             event.id == ControlId::HeadphoneCue && event.value > 0.0) {
             const bool enabled = engine != nullptr &&
-                engine->headphoneCue[event.deck].load(
+                currentEngine()->headphoneCue[event.deck].load(
                     std::memory_order_relaxed);
             event.value = enabled ? 0.0 : 1.0;
         }
@@ -467,14 +467,14 @@ struct MidiEngine::Impl {
         if (event.deck == kNoDeck && event.id == ControlId::MasterCue &&
             event.value > 0.0) {
             const bool enabled = engine != nullptr &&
-                engine->masterCue.load(std::memory_order_relaxed);
+                currentEngine()->masterCue.load(std::memory_order_relaxed);
             event.value = enabled ? 0.0 : 1.0;
         }
 
         if (event.deck >= 0 && event.deck < 2 &&
             event.id == ControlId::Quantize && event.value > 0.0 &&
             engine != nullptr) {
-            event.value = engine->deck(event.deck).quantizeHotCues.load(
+            event.value = currentEngine()->deck(event.deck).quantizeHotCues.load(
                               std::memory_order_relaxed)
                 ? 0.0 : 1.0;
         }
@@ -487,7 +487,7 @@ struct MidiEngine::Impl {
             const double position = tempoFaderPositionFromRatio(
                 event.value, kSeratoTempoRanges.front());
             event.value = tempoRatioFromFaderPosition(
-                position, engine->deck(event.deck).tempoRange.load(
+                position, currentEngine()->deck(event.deck).tempoRange.load(
                               std::memory_order_relaxed));
         }
 
@@ -497,13 +497,13 @@ struct MidiEngine::Impl {
             // manual bounds while no loop is active, or resize the current
             // loop when it is active.
             event = Flx4Mapping::resolveLoopButtonAction(
-                event, engine->deck(event.deck).loopActive.load(
+                event, currentEngine()->deck(event.deck).loopActive.load(
                            std::memory_order_relaxed));
         }
 
         if (event.deck >= 0 && event.deck < 2 &&
             event.id == ControlId::LoopAuto && engine != nullptr &&
-            engine->deck(event.deck).loopActive.load(
+            currentEngine()->deck(event.deck).loopActive.load(
                 std::memory_order_relaxed)) {
             // The FLX4 exposes one combined 4 BEAT/EXIT button. Its note is
             // state-independent, so resolve the action against engine truth.
@@ -511,7 +511,7 @@ struct MidiEngine::Impl {
             event.value = 1.0;
         }
 
-        ControlBus* const targetBus = bus;
+        ControlBus* const targetBus = currentBus();
         if (targetBus == nullptr) {
             return;
         }
@@ -527,7 +527,7 @@ struct MidiEngine::Impl {
     void handleMidiEventOnGui(const ControlEvent& event)
     {
         emit owner->hardwareControlObserved(event);
-        if (event.id == ControlId::Crossfader && engine && !engine->crossfaderEnabled.load()) {
+        if (event.id == ControlId::Crossfader && engine && !currentEngine()->crossfaderEnabled.load()) {
             takeover.rememberHardware(event);
             emit owner->hardwareStateChanged();
             return;
@@ -546,7 +546,7 @@ struct MidiEngine::Impl {
         if (SoftTakeover::supports(event))
             emit owner->hardwareStateChanged();
         if (accepted && bus != nullptr)
-            bus->dispatch(event, Origin::Midi);
+            currentBus()->dispatch(event, Origin::Midi);
     }
 
     void postSharedFxEvent(const ControlEvent& event) noexcept
@@ -561,7 +561,7 @@ struct MidiEngine::Impl {
             if (!assigned[static_cast<std::size_t>(deck)])
                 continue;
 
-            Deck& target = engine->deck(deck);
+            Deck& target = currentEngine()->deck(deck);
             double value = event.value;
             switch (event.id) {
             case ControlId::FxOn:
@@ -605,9 +605,16 @@ struct MidiEngine::Impl {
 
     void observeEvent(const ControlEvent& event, Origin origin)
     {
+        if (event.id == ControlId::BeatSync && engine && event.deck >= 0 && event.deck < 2) {
+            // The button changes software tempo without moving the physical
+            // fader. Refresh its ghost/pickup target even for a MIDI press.
+            observeEvent({event.deck, ControlId::Tempo,
+                          currentEngine()->deck(event.deck).tempoRatio.load()}, Origin::System);
+            return;
+        }
         if (event.id == ControlId::CrossfaderEnabled && engine) {
-            if (engine->crossfaderEnabled.load() && !manualFrozen)
-                takeover.retarget({kNoDeck, ControlId::Crossfader, engine->crossfader.load()});
+            if (currentEngine()->crossfaderEnabled.load() && !manualFrozen)
+                takeover.retarget({kNoDeck, ControlId::Crossfader, currentEngine()->crossfader.load()});
             else
                 takeover.releaseControl(kNoDeck, ControlId::Crossfader);
             takeoverFrozen.store(takeover.active(), std::memory_order_release);
@@ -653,7 +660,7 @@ struct MidiEngine::Impl {
 
         if (event.id == ControlId::Cue) {
             cue[deck] = engine != nullptr &&
-                engine->deck(event.deck).cuePointSec.load(
+                currentEngine()->deck(event.deck).cuePointSec.load(
                     std::memory_order_relaxed) >= 0.0;
             if (mirrorToController) {
                 sendLed(event.deck, ControlId::Cue, cue[deck]);
@@ -663,7 +670,7 @@ struct MidiEngine::Impl {
 
         if (event.id == ControlId::HeadphoneCue) {
             const bool actual = engine != nullptr &&
-                engine->headphoneCue[event.deck].load(
+                currentEngine()->headphoneCue[event.deck].load(
                     std::memory_order_relaxed);
             headphoneCue[deck] = actual;
             // The FLX4 channel-CUE LED is host-controlled, so acknowledge
@@ -674,7 +681,7 @@ struct MidiEngine::Impl {
 
         if (event.id == ControlId::Quantize) {
             const bool actual = engine != nullptr &&
-                engine->deck(event.deck).quantizeHotCues.load(
+                currentEngine()->deck(event.deck).quantizeHotCues.load(
                     std::memory_order_relaxed);
             quantize[deck] = actual;
             // Quantize is host state, so acknowledge physical toggles too.
@@ -689,7 +696,7 @@ struct MidiEngine::Impl {
             event.id == ControlId::LoopDouble ||
             event.id == ControlId::LoopAuto) {
             const bool actual = engine != nullptr &&
-                engine->deck(event.deck).loopActive.load(
+                currentEngine()->deck(event.deck).loopActive.load(
                     std::memory_order_relaxed);
             const bool changed = loopActive[deck] != actual;
             loopActive[deck] = actual;
@@ -718,7 +725,7 @@ struct MidiEngine::Impl {
 
         const auto pad = static_cast<std::size_t>(idValue - firstHotCue);
         const TrackDataPtr currentTrack = engine != nullptr
-            ? engine->deck(event.deck).track()
+            ? currentEngine()->deck(event.deck).track()
             : TrackDataPtr {};
         hotCue[deck][pad] = currentTrack
             ? currentTrack->hotCues[pad] >= 0.0
@@ -734,7 +741,7 @@ struct MidiEngine::Impl {
             return;
         }
 
-        on=Flx4Mapping::preparationLedState(id,on,engine && engine->liveProgramActive(),preparationPulse);
+        on=Flx4Mapping::preparationLedState(id,on,engine && currentEngine()->liveProgramActive(),preparationPulse);
         const auto message = Flx4Mapping::ledMessage(deck, id, on);
         if (!message.has_value()) {
             return;
@@ -828,7 +835,7 @@ struct MidiEngine::Impl {
         for (DeckId deck = 0; deck < 2; ++deck) {
             const auto index = static_cast<std::size_t>(deck);
             const bool actual =
-                engine->deck(deck).playing.load(std::memory_order_relaxed);
+                currentEngine()->deck(deck).playing.load(std::memory_order_relaxed);
             if (playing[index].load(std::memory_order_relaxed) != actual) {
                 playing[index].store(actual, std::memory_order_relaxed);
                 if (connected) {
@@ -837,7 +844,7 @@ struct MidiEngine::Impl {
             }
 
             const bool actualCue =
-                engine->deck(deck).cuePointSec.load(
+                currentEngine()->deck(deck).cuePointSec.load(
                     std::memory_order_relaxed) >= 0.0;
             if (cue[index] != actualCue) {
                 cue[index] = actualCue;
@@ -846,7 +853,7 @@ struct MidiEngine::Impl {
             }
 
             const bool actualLoop =
-                engine->deck(deck).loopActive.load(std::memory_order_relaxed);
+                currentEngine()->deck(deck).loopActive.load(std::memory_order_relaxed);
             if (loopActive[index] != actualLoop) {
                 loopActive[index] = actualLoop;
                 if (connected)
@@ -854,7 +861,7 @@ struct MidiEngine::Impl {
             }
 
             const bool actualFx =
-                engine->deck(deck).fxOn.load(std::memory_order_relaxed);
+                currentEngine()->deck(deck).fxOn.load(std::memory_order_relaxed);
             if (fxOn[index] != actualFx) {
                 fxOn[index] = actualFx;
                 if (connected)
@@ -862,7 +869,7 @@ struct MidiEngine::Impl {
             }
 
             const bool actualHeadphoneCue =
-                engine->headphoneCue[deck].load(std::memory_order_relaxed);
+                currentEngine()->headphoneCue[deck].load(std::memory_order_relaxed);
             if (headphoneCue[index] != actualHeadphoneCue) {
                 headphoneCue[index] = actualHeadphoneCue;
                 if (connected)
@@ -871,7 +878,7 @@ struct MidiEngine::Impl {
             }
 
             const bool actualQuantize =
-                engine->deck(deck).quantizeHotCues.load(
+                currentEngine()->deck(deck).quantizeHotCues.load(
                     std::memory_order_relaxed);
             if (quantize[index] != actualQuantize) {
                 quantize[index] = actualQuantize;
@@ -879,7 +886,7 @@ struct MidiEngine::Impl {
                     sendLed(deck, ControlId::Quantize, actualQuantize);
             }
 
-            const TrackDataPtr currentTrack = engine->deck(deck).track();
+            const TrackDataPtr currentTrack = currentEngine()->deck(deck).track();
             for (std::size_t pad = 0; pad < hotCue[index].size(); ++pad) {
                 const bool actualHotCue = currentTrack
                     ? currentTrack->hotCues[pad] >= 0.0
@@ -903,7 +910,7 @@ struct MidiEngine::Impl {
             return;
         for (DeckId deck = 0; deck < 2; ++deck) {
             const float peak = std::clamp(
-                engine->deck(deck).channelLevel.load(
+                currentEngine()->deck(deck).channelLevel.load(
                     std::memory_order_relaxed),
                 0.0f, 1.0f);
             unsigned char value = 0;
@@ -933,20 +940,20 @@ struct MidiEngine::Impl {
             const auto index = static_cast<std::size_t>(deck);
             if (engine != nullptr) {
                 playing[index].store(
-                    engine->deck(deck).playing.load(std::memory_order_relaxed),
+                    currentEngine()->deck(deck).playing.load(std::memory_order_relaxed),
                     std::memory_order_relaxed);
-                cue[index] = engine->deck(deck).cuePointSec.load(
+                cue[index] = currentEngine()->deck(deck).cuePointSec.load(
                     std::memory_order_relaxed) >= 0.0;
-                loopActive[index] = engine->deck(deck).loopActive.load(
+                loopActive[index] = currentEngine()->deck(deck).loopActive.load(
                     std::memory_order_relaxed);
-                fxOn[index] = engine->deck(deck).fxOn.load(
+                fxOn[index] = currentEngine()->deck(deck).fxOn.load(
                     std::memory_order_relaxed);
-                headphoneCue[index] = engine->headphoneCue[deck].load(
+                headphoneCue[index] = currentEngine()->headphoneCue[deck].load(
                     std::memory_order_relaxed);
-                quantize[index] = engine->deck(deck).quantizeHotCues.load(
+                quantize[index] = currentEngine()->deck(deck).quantizeHotCues.load(
                     std::memory_order_relaxed);
 
-                const TrackDataPtr currentTrack = engine->deck(deck).track();
+                const TrackDataPtr currentTrack = currentEngine()->deck(deck).track();
                 for (std::size_t pad = 0; pad < hotCue[index].size(); ++pad) {
                     hotCue[index][pad] = currentTrack
                         ? currentTrack->hotCues[pad] >= 0.0
@@ -978,9 +985,9 @@ struct MidiEngine::Impl {
     {
         if (engine == nullptr) return 0.0;
         if (id == ControlId::Crossfader)
-            return engine->crossfader.load(std::memory_order_relaxed);
+            return currentEngine()->crossfader.load(std::memory_order_relaxed);
         if (deck < 0 || deck >= 2) return 0.0;
-        const Deck& target = engine->deck(deck);
+        const Deck& target = currentEngine()->deck(deck);
         switch (id) {
         case ControlId::Tempo:  return target.tempoRatio.load(std::memory_order_relaxed);
         case ControlId::Fader:  return target.fader.load(std::memory_order_relaxed);
@@ -1005,7 +1012,7 @@ struct MidiEngine::Impl {
         for (DeckId deck = 0; deck < 2; ++deck)
             for (ControlId control : deckControls)
                 result.push_back({deck, control, engineValue(deck, control)});
-        if (engine && engine->crossfaderEnabled.load())
+        if (engine && currentEngine()->crossfaderEnabled.load())
             result.push_back({kNoDeck, ControlId::Crossfader,
                               engineValue(kNoDeck, ControlId::Crossfader)});
         return result;
@@ -1102,6 +1109,11 @@ struct MidiEngine::Impl {
     }
 
     MidiEngine* owner = nullptr;
+    ControlBus* currentBus() const { auto* target=selectedBus.load(); return target ? target : bus; }
+    AudioEngine* currentEngine() const { auto* target=selectedEngine.load(); return target ? target : engine; }
+    std::atomic<ControlBus*> selectedBus{nullptr};
+    std::atomic<AudioEngine*> selectedEngine{nullptr};
+    QMetaObject::Connection selectedMirror;
     ControlBus* bus = nullptr;
     AudioEngine* engine = nullptr;
     QTimer pollTimer;
@@ -1166,6 +1178,19 @@ MidiEngine::MidiEngine(
 }
 
 MidiEngine::~MidiEngine() = default;
+
+void MidiEngine::setControlTarget(ControlBus* bus,AudioEngine* engine) {
+    if(!bus || !engine) return;
+    QObject::disconnect(impl_->selectedMirror);
+    impl_->selectedBus.store(bus); impl_->selectedEngine.store(engine);
+    if(bus!=impl_->bus) impl_->selectedMirror=connect(bus,&ControlBus::eventDispatched,this,
+        [this](const ControlEvent& event,Origin origin) { impl_->observeEvent(event,origin); });
+    impl_->takeover.clear();
+    if(controllerConnected()) impl_->takeover.arm(impl_->absoluteSoftwareTargets());
+    impl_->takeoverFrozen.store(impl_->takeover.active());
+    impl_->syncLedState();
+    emit softTakeoverChanged(); emit hardwareStateChanged();
+}
 
 void MidiEngine::start()
 {

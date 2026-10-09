@@ -1,0 +1,74 @@
+name: GravitinoPocket
+options:
+  deploymentTarget:
+    iOS: "17.5"
+  createIntermediateGroups: true
+packages:
+  GravitinoTransfer:
+    path: Transfer
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    CLANG_CXX_LANGUAGE_STANDARD: c++20
+    ENABLE_USER_SCRIPT_SANDBOXING: YES
+    CODE_SIGN_STYLE: Automatic
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+targets:
+  GravitinoPocket:
+    type: application
+    platform: iOS
+    sources: [App]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.gravitino.pocket
+        PRODUCT_NAME: GravitinoPocket
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        TARGETED_DEVICE_FAMILY: "1"
+        SWIFT_OBJC_BRIDGING_HEADER: App/Bridge.h
+        OTHER_LDFLAGS: ["$(inherited)", "-lc++", "-lz", "-liconv"]
+        LIBRARY_SEARCH_PATHS: ["$(inherited)", "$(SRCROOT)/../build-mobile-core", "$(SRCROOT)/../build-mobile-deps/qt/6.10.1/ios/lib"]
+        ENABLE_PREVIEWS: NO
+        SUPPORTS_MACCATALYST: NO
+        SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
+    info:
+      path: build/Info.plist
+      properties:
+        CFBundleDisplayName: Gravitino
+        LSRequiresIPhoneOS: true
+        NSCameraUsageDescription: Scan a private Gravitino QR code to import a transition and its songs.
+        NSLocalNetworkUsageDescription: Transfer a chosen transition directly from your Mac when nearby.
+        UIBackgroundModes: [audio]
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        UILaunchScreen: {}
+        LSSupportsOpeningDocumentsInPlace: true
+        UIFileSharingEnabled: true
+        CFBundleURLTypes:
+          - CFBundleURLName: com.gravitino.transfer
+            CFBundleURLSchemes: [gravitino]
+    dependencies:
+      - package: GravitinoTransfer
+      - framework: ../build-mobile-core/libGravitinoCore.a
+        embed: false
+      - framework: ../build-mobile-core/libyaml.a
+        embed: false
+      - framework: ../build-mobile-deps/qt/6.10.1/ios/lib/QtCore.framework
+        embed: false
+      - framework: ../build-mobile-deps/qt/6.10.1/ios/lib/libQt6BundledPcre2.a
+        embed: false
+      - sdk: AVFoundation.framework
+      - sdk: AudioToolbox.framework
+      - sdk: CoreFoundation.framework
+      - sdk: Foundation.framework
+      - sdk: UIKit.framework
+      - sdk: UniformTypeIdentifiers.framework
+      - sdk: MobileCoreServices.framework
+      - sdk: IOKit.framework
+      - sdk: Security.framework
+      - sdk: Network.framework
+      - sdk: SystemConfiguration.framework
+schemes:
+  GravitinoPocket:
+    build:
+      targets:
+        GravitinoPocket: all

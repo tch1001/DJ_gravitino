@@ -365,7 +365,8 @@ JogWheelWidget::JogWheelWidget(int deckIndex, ControlBus* bus,
     setFixedSize(72, 72);
     setCursor(Qt::SizeFDiagCursor);
     setToolTip(tr("Fine-adjust platter — drag toward bottom-left to move "
-                  "forward or top-right to move backward (1 ms per pixel)"));
+                  "forward or top-right to move backward (0.2 ms per pixel). "
+                  "During playback the adjustment is smoothed without pausing."));
 }
 
 void JogWheelWidget::setPositionSec(double positionSec, bool trackAvailable)
@@ -565,16 +566,17 @@ DeckWidget::DeckWidget(int deckIndex, ControlBus* bus, AudioEngine* engine,
     info->addWidget(timeLabel_, 1, 1, Qt::AlignRight);
     mainCol->addLayout(info);
 
-    // Transport row: PLAY, CUE, one-shot phase SYNC, per-deck QUANTIZE.
+    // Transport row: PLAY, CUE, one-shot BEAT SYNC, per-deck QUANTIZE.
     auto* transport = new QHBoxLayout;
     playBtn_ = new FitPushButton(tr("PLAY"));
     playBtn_->setObjectName(
         QStringLiteral("deck%1PlayButton").arg(deckIndex_));
     playBtn_->setCheckable(true);
     cueBtn_ = new FitPushButton(tr("CUE")); // hold-to-preview: NOT checkable
-    syncBtn_ = new FitPushButton(tr("SYNC"));
+    syncBtn_ = new FitPushButton(tr("BEAT SYNC"));
+    syncBtn_->setObjectName(QStringLiteral("deck%1BeatSyncButton").arg(deckIndex_));
     syncBtn_->setToolTip(
-        tr("Align this deck to the other deck's beat phase once (does not change BPM)"));
+        tr("Match this deck to the other deck's current BPM and align the beats once. Also triggered by BEAT SYNC on the FLX4."));
     quantizeBtn_ = new FitPushButton(tr("QUANT"));
     preservePitchCheck_ = new QCheckBox(tr("KEY LOCK"));
     preservePitchCheck_->setChecked(
@@ -642,7 +644,7 @@ DeckWidget::DeckWidget(int deckIndex, ControlBus* bus, AudioEngine* engine,
         b->setMinimumHeight(26);
     playBtn_->setFixedWidth(48);
     cueBtn_->setFixedWidth(44);
-    syncBtn_->setFixedWidth(46);
+    syncBtn_->setFixedWidth(76);
     quantizeBtn_->setFixedWidth(52);
     gridBtn_->setMinimumHeight(26);
     gridBtn_->setFixedWidth(54);
@@ -1106,7 +1108,7 @@ DeckWidget::DeckWidget(int deckIndex, ControlBus* bus, AudioEngine* engine,
     connect(cueBtn_, &QPushButton::released, this,
             [this] { dispatch(ControlId::Cue, 0.0); });
     connect(syncBtn_, &QPushButton::clicked, this,
-            [this] { dispatch(ControlId::TempoSync); });
+            [this] { dispatch(ControlId::BeatSync); });
     connect(quantizeBtn_, &QPushButton::toggled, this, [this](bool enabled) {
         dispatch(ControlId::Quantize, enabled ? 1.0 : 0.0);
     });
@@ -2603,13 +2605,15 @@ void DeckWidget::onBusEvent(const ControlEvent& e, Origin origin)
     Q_UNUSED(origin);
     if (e.deck != deckIndex_) return;
     switch (e.id) {
+    case ControlId::BeatSync:
     case ControlId::Tempo: {
+        const double ratio = engine_->deck(deckIndex_).tempoRatio.load();
         QSignalBlocker block(tempoSlider_);
         tempoSlider_->setValue(ratioToSlider(
-            e.value, engine_->deck(deckIndex_).tempoRange.load(
+            ratio, engine_->deck(deckIndex_).tempoRange.load(
                          std::memory_order_acquire)));
         tempoLabel_->setText(
-            QString::asprintf("%+.1f%%", (e.value - 1.0) * 100.0));
+            QString::asprintf("%+.1f%%", (ratio - 1.0) * 100.0));
         break;
     }
     case ControlId::TempoRange:

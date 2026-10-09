@@ -19,7 +19,10 @@ struct SetRenderRequest {
     bool keyLock = true;
 };
 struct SetRenderPlan {
-    std::vector<TrackDataPtr> tracks; // N+1 metadata snapshots in playback order
+    std::vector<TrackDataPtr> tracks; // playback order, including disconnected starts
+    std::vector<size_t> outgoingTracks, incomingTracks;
+    std::vector<bool> restartBefore; // sequential fade boundary before this edge
+    std::vector<size_t> missingStemTracks;
     QStringList errors, warnings;
     double estimatedSeconds = 0;
     bool valid() const { return errors.isEmpty() && tracks.size() > 1; }
@@ -34,6 +37,10 @@ using SetRenderCancel = std::function<bool()>;
 
 std::vector<TrackDataPtr> readSetCatalog(const QString& path, QString* error);
 TrackDataPtr setAssetProfile(const TrackData& source);
+// Read-only decoders shared with portrait-video export. Keep saved grids and
+// cues; verify audio identity rather than running analysis or writing caches.
+TrackDataPtr decodeSetAsset(const TrackData& profile, QString* error);
+StemSetPtr decodeSetStems(const QString& stemsRoot, const TrackData& track, QString* error);
 std::vector<GvtFile> transitionsForSetSongs(const QStringList& songs,
     const std::vector<GvtFile>& files, QStringList* errors);
 SetRenderPlan planTransitionSet(const SetRenderRequest& request);

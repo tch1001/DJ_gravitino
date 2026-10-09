@@ -1,5 +1,16 @@
 build*/
+build*.log
+/tmp/
 *.wav
 .DS_Store
 compile_commands.json
 selftest_*.gvt
+mobile/Transfer/.build/
+mobile/Transfer/.swiftpm/
+mobile/GravitinoPocket.xcodeproj/
+mobile/Signing.local.yml
+aqtinstall.log
+build-mobile-*.log
+build-mobile-invite.jsonl
+build-mobile-*-invite.jsonl
+mobile/build/

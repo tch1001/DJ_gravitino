@@ -3,6 +3,7 @@
 #include "library/TrackLibrary.h"
 #include "library/LibraryAnalysisInternal.h"
 #include "ui/LibraryWidget.h"
+#include "ui/TransitionStatusCache.h"
 #include "ui/Theme.h"
 #include "control/ControlBus.h"
 #include <QApplication>
@@ -17,6 +18,7 @@
 #include <QTableView>
 #include <QTemporaryDir>
 #include <QThread>
+#include <QUuid>
 #include <array>
 #include <atomic>
 #include <cstdio>
@@ -162,11 +164,11 @@ void transition_click_prioritizes_both_songs_and_waits_for_verified_audio(const 
             Q_ARG(QModelIndex, table->model()->index(0, 0))));
     };
     CHECK(table->model()->headerData(7, Qt::Horizontal).toString() == "Status");
-    CHECK(table->model()->index(0, 7).data().toString().contains("Queued"));
+    CHECK(until([&] { return table->model()->index(0, 7).data().toString().contains("Queued"); }));
     click();
     CHECK(until([&] { return work.calls[7] == 1; }));
     CHECK(!engine.deck(0).track() && !engine.deck(1).track() && selected == 0);
-    CHECK(table->model()->index(0, 7).data().toString().contains("priority"));
+    CHECK(until([&] { return table->model()->index(0, 7).data().toString().contains("priority"); }));
     work.released[7] = true;
     CHECK(until([&] { return work.calls[8] == 1; }));
     CHECK(!engine.deck(0).track() && !engine.deck(1).track());
@@ -174,10 +176,178 @@ void transition_click_prioritizes_both_songs_and_waits_for_verified_audio(const 
     CHECK(until([&] { return selected == 1; }));
     CHECK(engine.deck(0).track() == library.trackAt(7));
     CHECK(engine.deck(1).track() == library.trackAt(8));
-    CHECK(table->model()->index(0, 7).data().toString() == "Ready (2/2 songs)");
+    CHECK(until([&] { return table->model()->index(0, 7).data().toString() == "Ready (2/2 songs)"; }));
     work.releaseAll();
     CHECK(until([&] { return bool(library.trackAt(6)); }));
     QString removeError; CHECK(transitions.deleteTransition(file, &removeError));
+}
+
+void progress_never_repeats_matching_and_invalidations_stay_local()
+{
+    using Cache = gvt::detail::TransitionStatusCache;
+    Cache cache;
+    constexpr int edges = 120, tracks = 500;
+    cache.reset(edges, tracks);
+    int calls = 0;
+    const auto drain = [&] {
+        while (cache.hasPending()) cache.processOne([&](int edge, bool outgoing, int track) {
+            ++calls;
+            return track == edge + (outgoing ? 0 : 1);
+        });
+    };
+    drain();
+    CHECK(calls == edges * 2 * tracks);
+    for (int edge = 0; edge < edges; ++edge) cache.takeDirty(edge);
+    for (int repeat = 0; repeat < 1000; ++repeat) cache.progressChanged(7);
+    CHECK(!cache.hasPending());
+    CHECK(cache.takeDirty(6) && cache.takeDirty(7));
+    CHECK(!cache.takeDirty(8));
+    CHECK(cache.row(7).endpoints[0][7] == Cache::Match::Yes);
+    calls = 0;
+    cache.invalidateTrack(7);
+    cache.invalidateTrack(7); // one pending check, even during progress storms
+    drain();
+    CHECK(calls == edges * 2);
+    calls = 0;
+    cache.invalidateEndpoint(6, 1);
+    drain();
+    CHECK(calls == tracks);
+    calls = 0;
+    cache.appendTracks(tracks + 1);
+    drain();
+    CHECK(calls == edges * 2);
+    // A rescan/store reload cancels all pending references to old row indices.
+    cache.invalidateTrack(499);
+    cache.reset(1, 2);
+    calls = 0;
+    drain();
+    CHECK(calls == 4);
+}
+
+void searching_and_painting_do_not_rescan_songs_during_analysis(const QString& root)
+{
+    using namespace gvt;
+    const auto previousTransitions = qgetenv("GRAVITINO_TRANSITIONS_DIR");
+    const auto previousCatalog = qgetenv("GRAVITINO_CATALOG_PATH");
+    qputenv("GRAVITINO_TRANSITIONS_DIR", (root + "/search-transitions").toUtf8());
+    qputenv("GRAVITINO_CATALOG_PATH", (root + "/search-catalog.json").toUtf8());
+    struct CountingLibrary : TrackLibrary {
+        mutable int statusReads = 0;
+        QVariant data(const QModelIndex& index, int role) const override
+        {
+            if (index.column() == 5) ++statusReads;
+            return TrackLibrary::data(index, role);
+        }
+    } library;
+    Workers work;
+    const auto dir = fixtures(root, "search-audio", 0, 24);
+    std::vector<TrackDataPtr> profiles;
+    for (int i = 0; i < 24; ++i) {
+        auto profile = std::make_shared<TrackData>();
+        profile->filePath = dir + QStringLiteral("/%1.wav").arg(i, 2, 10, QLatin1Char('0'));
+        profile->title = i == 21 ? "Le Gayi" : QStringLiteral("Track %1").arg(i);
+        profile->fingerprint = QStringLiteral("gvfp1:queue-%1").arg(i);
+        QByteArray bytes(256, 0);
+        for (int j = 0; j < bytes.size(); ++j) bytes[j] = char((i * 71 + j * (i + 31)) % 256);
+        profile->structureFingerprint = "gvsf2:" + QString::fromLatin1(bytes.toHex());
+        profile->bpm = 120; profile->durationSec = 16;
+        profile->songId = library.songCatalog()->registerAsset(*profile);
+        CHECK(!profile->songId.isEmpty());
+        profiles.push_back(profile);
+    }
+    detail::setLibraryAnalyzerForTesting(library,
+        [analyze = work.analyzer(), profiles](const QString& path, QString* error,
+                                            const detail::AnalysisProgress& progress) {
+            auto track = analyze(path, error, progress);
+            const int row = QFileInfo(path).baseName().toInt();
+            if (track && row < static_cast<int>(profiles.size())) {
+                // A retry decodes the same audio as its cached identity, not a
+                // structurally different replacement with a new canonical ID.
+                track->structureFingerprint = profiles[row]->structureFingerprint;
+                track->durationSec = profiles[row]->durationSec;
+                track->title = profiles[row]->title;
+            }
+            return track;
+        });
+    library.scanFolder(dir);
+    TransitionStore transitions;
+    transitions.setSongCatalog(library.songCatalog());
+    QDir().mkpath(transitions.directory());
+    for (int edge = 0; edge < 120; ++edge) {
+        GvtFile file;
+        file.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        file.name = QStringLiteral("Search fixture %1").arg(edge);
+        file.masterBpm = 120; file.endBeat = 8;
+        for (int side = 0; side < 2; ++side) {
+            auto& ref = side == 0 ? file.from : file.to;
+            const auto& profile = profiles[21 + side];
+            ref.title = profile->title; ref.fingerprint = profile->fingerprint;
+            ref.bpm = 120; ref.durationSec = 16;
+            ref.fingerprints.push_back({"gravitino-structure-2", profile->structureFingerprint});
+        }
+        QString error;
+        CHECK(saveTransitionFile(file, transitions.directory() + QStringLiteral("/%1.transition").arg(edge), &error));
+    }
+    transitions.reload();
+    ControlBus bus; AudioEngine engine(&bus);
+    LibraryWidget widget(&library, &engine, &transitions);
+    auto* table = widget.findChild<QTableView*>("transitionLibraryTable");
+    auto* search = widget.findChild<QLineEdit*>("librarySearchField");
+    auto* proxy = qobject_cast<QSortFilterProxyModel*>(table->model());
+    auto* model = proxy->sourceModel();
+    CHECK(until([&] {
+        for (int edge = 0; edge < model->rowCount(); ++edge)
+            if (!model->index(edge, 7).data().toString().contains("Queued")) return false;
+        return true;
+    }));
+    library.statusReads = 0;
+    for (int repeat = 0; repeat < 40; ++repeat) {
+        for (const auto& query : {"l", "le", "le g", "le gayi", "no such song", ""}) {
+            search->setText(query); // includes the hidden transition page
+            CHECK(table->model()->rowCount() == (QString(query) == "no such song" ? 0 : 120));
+        }
+        for (int edge = 0; edge < model->rowCount(); ++edge)
+            for (int role : {Qt::DisplayRole, Qt::ToolTipRole, Qt::UserRole})
+                CHECK(model->index(edge, 7).data(role).isValid());
+    }
+    CHECK(library.statusReads == 0); // table reads cannot trigger endpoint scans
+    int changes = 0;
+    QObject::connect(model, &QAbstractItemModel::dataChanged, &widget,
+        [&](const QModelIndex&, const QModelIndex&, const QList<int>& roles) {
+            ++changes;
+            CHECK(!roles.empty() && !roles.contains(proxy->filterRole()));
+        });
+    for (int repeat = 0; repeat < 500; ++repeat)
+        library.dataChanged(library.index(21, 5), library.index(21, 5));
+    CHECK(changes == 0); // no synchronous, whole-model change storm
+    QElapsedTimer settle; settle.start();
+    CHECK(until([&] { return settle.elapsed() > 150; }));
+    CHECK(changes == 0); // unchanged progress does not dirty the view
+
+    // Confirmed bindings override evidence and invalidate only that endpoint.
+    const auto& file = transitions.all().front();
+    CHECK(library.songCatalog()->confirmEndpointBinding(file.id, true, "unavailable-song"));
+    library.transitionGraphChanged();
+    CHECK(until([&] { return model->index(0, 7).data().toString().contains("Missing"); }));
+    CHECK(!model->index(1, 7).data().toString().contains("Missing"));
+    CHECK(library.songCatalog()->confirmEndpointBinding(file.id, true, profiles[21]->songId));
+    library.transitionGraphChanged();
+    CHECK(until([&] { return model->index(0, 7).data().toString().contains("OUT: Queued"); }));
+    library.prioritizeAnalysis(21);
+    CHECK(until([&] { return work.calls[21] == 1; }));
+    work.fail[21] = true; work.released[21] = true;
+    CHECK(until([&] { return model->index(0, 7).data().toString().contains("Broken test audio"); }));
+    work.fail[21] = false;
+    library.prioritizeAnalysis(21);
+    CHECK(until([&] { return model->index(0, 7).data().toString().contains("OUT: Ready"); }));
+    library.prioritizeAnalysis(22); work.released[22] = true;
+    CHECK(until([&] { return model->index(0, 7).data().toString() == "Ready (2/2 songs)"; }));
+    // Rescan drops ready matches; newly arriving audio re-resolves them safely.
+    library.scanFolder(fixtures(root, "search-rescan", 26, 28));
+    work.releaseAll();
+    CHECK(until([&] { return model->index(0, 7).data().toString().contains("Missing"); }));
+    qputenv("GRAVITINO_TRANSITIONS_DIR", previousTransitions);
+    qputenv("GRAVITINO_CATALOG_PATH", previousCatalog);
 }
 
 void request_import_keeps_existing_tracks_and_workers(const QString& root)
@@ -390,6 +560,8 @@ int main(int argc, char** argv)
     qputenv("GRAVITINO_TRANSITIONS_DIR", temporary.filePath("transitions").toUtf8());
     load_requests_skip_background_work_and_do_not_duplicate(temporary.path());
     transition_click_prioritizes_both_songs_and_waits_for_verified_audio(temporary.path());
+    progress_never_repeats_matching_and_invalidations_stay_local();
+    searching_and_painting_do_not_rescan_songs_during_analysis(temporary.path());
     request_import_keeps_existing_tracks_and_workers(temporary.path());
     errors_retry_and_rescans_cancel_old_results(temporary.path());
     queued_loads_follow_the_requested_song_not_selection(temporary.path());

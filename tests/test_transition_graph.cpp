@@ -60,6 +60,20 @@ int main()
     const GvtTrackRef d = song(QStringLiteral("D"), QStringLiteral("same-d"),
                                20.0);
 
+    auto oldB=b; oldB.fingerprints.clear(); oldB.fingerprint="gvfp1:shared-b";
+    oldB.fingerprints.push_back({"gvfp1",oldB.fingerprint,{}});
+    auto newB=b; newB.fingerprint=oldB.fingerprint;
+    newB.fingerprints.push_back(oldB.fingerprints.front());
+    CHECK(transitionGraphEndpointKey(oldB)!=transitionGraphEndpointKey(newB));
+    CHECK(transitionGraphEndpointsMatch(oldB,newB));
+    CHECK(transitionGraphEndpointsMatch(newB,oldB));
+    auto otherB=song("B","different-arrangement");
+    CHECK(!transitionGraphEndpointsMatch(newB,otherB));
+    CHECK(!transitionGraphEndpointsMatch(oldB,otherB));
+    auto metadataOnly=oldB; metadataOnly.fingerprint.clear(); metadataOnly.fingerprints.clear();
+    CHECK(!transitionGraphEndpointsMatch(oldB,metadataOnly));
+    CHECK(transitionGraphEndpointsMatch(metadataOnly,metadataOnly));
+
     std::vector<GvtFile> files;
     // A: 32 s to its transition + 8 s transition. Incoming B launches at
     // transition beat 4 and therefore arrives at track beat 28.

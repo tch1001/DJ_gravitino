@@ -1,5 +1,6 @@
 // TransitionPlayer — beat-clock replay scheduler (Perform) and prompt/score
-// engine (Tutorial). Runs on a ~5 ms QTimer, GUI thread.
+// engine (Tutorial). Live uses a GUI timer; private renderers use their owning
+// worker's audio clock. Instances and their bus/engine never cross threads.
 // Owner: claude-transitions.
 #include "TransitionEngine.h"
 #include "TransitionImpls.h"
@@ -23,14 +24,14 @@ constexpr double kTutorialMiss  = 4.0;  // auto-advance past events this late
 
 // Mode side-table: the pinned TransitionEngine.h declares PlayerMode but no
 // setter, so the mode is stashed here keyed by player instance (see
-// TransitionPlayerExt.h). GUI-thread only, like the player itself.
+// TransitionPlayerExt.h). Thread-local: each player stays on its owning thread.
 std::map<const TransitionPlayer*, PlayerMode>& modeTable() {
-    static std::map<const TransitionPlayer*, PlayerMode> t;
+    static thread_local std::map<const TransitionPlayer*, PlayerMode> t;
     return t;
 }
 
 std::map<const TransitionPlayer*, bool>& preserveOutgoingTempoTable() {
-    static std::map<const TransitionPlayer*, bool> t;
+    static thread_local std::map<const TransitionPlayer*, bool> t;
     return t;
 }
 

@@ -22,7 +22,10 @@
 #include "../ui/SetRenderWindow.h"
 #include "../ui/QtAccessibilityWorkaround.h"
 #include "../ui/Theme.h"
+#include "../video/TransitionVideo.h"
+#include "../ui/TransitionVideoDialog.h"
 #include "SelfTest.h"
+#include "../ipc/LocalServer.h"
 
 int main(int argc, char** argv)
 {
@@ -48,6 +51,42 @@ int main(int argc, char** argv)
     }
     if (args.contains(QStringLiteral("--selftest")))
         return gvt::runSelfTest(args); // headless: no window, no live device
+    if (args.contains("--export-video")) {
+        gvt::GvtFile file; QString error;
+        if (!gvt::loadTransitionFile(args.value(args.indexOf("--export-video") + 1), file, &error)) {
+            std::fprintf(stderr, "%s\n", qUtf8Printable(error)); return 1;
+        }
+        gvt::showTransitionVideoExport(file, nullptr);
+        return app.exec();
+    }
+    if (args.contains("--render-transition-video")) {
+        const auto argument = [&](const QString& key, const QString& fallback = QString()) {
+            return args.contains(key) ? args.value(args.indexOf(key) + 1) : fallback;
+        };
+        gvt::SetRenderRequest request; gvt::GvtFile file; QString error;
+        if (!gvt::loadTransitionFile(argument("--render-transition-video"), file, &error)) {
+            std::fprintf(stderr, "%s\n", qUtf8Printable(error)); return 1;
+        }
+        request.transitions = {file}; request.keyLock = !args.contains("--no-key-lock");
+        request.catalogPath = argument("--catalog"); request.stemsRoot = argument("--stems-root");
+        request.assetPaths = {argument("--outgoing-audio"), argument("--incoming-audio")};
+        gvt::TransitionVideoOptions options;
+        bool widthOk, leadOk, tailOk;
+        options.width = argument("--width", "1080").toInt(&widthOk);
+        options.leadInBeats = argument("--lead-in", "8").toDouble(&leadOk);
+        options.tailBeats = argument("--tail", "8").toDouble(&tailOk);
+        options.showTonePlay = !args.contains("--show-mixer");
+        if (!widthOk || !leadOk || !tailOk || argument("--output").isEmpty()) {
+            std::fprintf(stderr, "Use --output NEW.mp4 [--width 720|1080] [--lead-in BEATS] [--tail BEATS]\n"); return 1;
+        }
+        const auto result = gvt::renderTransitionVideo(request, options, argument("--output"),
+            [](double fraction, const QString& status) {
+                std::printf("%5.1f%% %s\n", fraction * 100, qUtf8Printable(status)); std::fflush(stdout);
+            });
+        if (!result.completed) { std::fprintf(stderr, "%s\n", qUtf8Printable(result.error)); return 1; }
+        std::printf("MP4 ready: %s (%.3f seconds)\n", qUtf8Printable(result.outputPath), result.manifest["duration_seconds"].toDouble());
+        return 0;
+    }
     if (args.contains("--render-set") || args.contains("--check-set")) {
         const bool check = args.contains("--check-set");
         const int index = args.indexOf(check ? "--check-set" : "--render-set");
@@ -154,6 +193,11 @@ int main(int argc, char** argv)
     gvt::MainWindow win(bus, engine, library, store, recorder, player, midi,
                         masterRec, stems);
     win.show();
+    if(!args.contains("--no-ipc")) {
+        QString ipcError;
+        if(!win.startLocalControl(gvt::LocalServer::defaultPath(),&ipcError))
+            qWarning().noquote()<<"Local IPC unavailable:"<<ipcError;
+    }
 
     if (args.contains(QStringLiteral("--cue-test"))) {
         QTimer::singleShot(1500, &win, [engine] {

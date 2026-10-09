@@ -47,7 +47,8 @@ inline bool transitionEventIsExecutable(const GvtEvent& event) noexcept
 {
     return event.control != ControlId::Crossfader &&
            event.control != ControlId::CrossfaderEnabled &&
-           event.control != ControlId::TonePlayEnable;
+           event.control != ControlId::TonePlayEnable &&
+           event.control != ControlId::BeatSync;
 }
 
 struct TransitionFingerprint {

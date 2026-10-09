@@ -138,35 +138,64 @@ double transitionEngineValue(AudioEngine& engine, int outgoingDeck,
     }
 }
 
+int transitionRenderFrames(const GvtFile& file, double beat, double bpm,
+                           double limit, int maximumFrames)
+{
+    double next = limit;
+    for (const auto& event : file.events)
+        if (transitionEventIsExecutable(event) && event.beat > beat + 1e-9)
+            next = std::min(next, event.beat);
+    const double frames = std::ceil((next - beat) * 60 / bpm * kSampleRate - 1e-8);
+    return static_cast<int>(std::clamp(frames, 1.0, double(maximumFrames)));
+}
+
 void copyTransitionPlaybackContext(AudioEngine& source, int sourceOutgoing,
                                    ControlBus& targetBus, AudioEngine& target)
 {
+    applyTransitionPlaybackContext(captureTransitionPlaybackContext(source, sourceOutgoing),
+                                   targetBus, target);
+}
+
+TransitionPlaybackContext captureTransitionPlaybackContext(AudioEngine& source,
+                                                           int sourceOutgoing)
+{
+    TransitionPlaybackContext context;
     const double xf = source.crossfader.load();
-    targetBus.dispatch({kNoDeck, ControlId::CrossfaderEnabled,
-                        source.crossfaderEnabled.load() ? 1.0 : 0.0}, Origin::System);
-    targetBus.dispatch({kNoDeck, ControlId::Crossfader,
-                        sourceOutgoing == 0 ? xf : 1.0 - xf}, Origin::System);
+    context.controls.push_back({kNoDeck, ControlId::CrossfaderEnabled,
+                        source.crossfaderEnabled.load() ? 1.0 : 0.0});
+    context.controls.push_back({kNoDeck, ControlId::Crossfader,
+                        sourceOutgoing == 0 ? xf : 1.0 - xf});
     for (Role role : {Role::FromDeck, Role::ToDeck}) {
         const int destination = role == Role::FromDeck ? 0 : 1;
         Deck& from = source.deck(destination == 0 ? sourceOutgoing
                                                   : 1 - sourceOutgoing);
-        Deck& to = target.deck(destination);
         for (ControlId control : {ControlId::Tempo, ControlId::Fader,
                 ControlId::EqLow, ControlId::EqMid, ControlId::EqHigh,
                 ControlId::Filter, ControlId::FxType, ControlId::FxOn,
                 ControlId::FxWet, ControlId::FxBeats, ControlId::Quantize,
                 ControlId::StemVocals, ControlId::StemMelody,
                 ControlId::StemBass, ControlId::StemDrums})
-            targetBus.dispatch({destination, control,
-                transitionEngineValue(source, sourceOutgoing, role, control)},
-                Origin::System);
-        targetBus.dispatch({destination, ControlId::Trim, from.trim.load()},
-                           Origin::System);
-        to.preservePitch.store(from.preservePitch.load());
-        to.cuePointSec.store(from.cuePointSec.load());
-        to.loopStartSec.store(from.loopStartSec.load());
-        to.loopEndSec.store(from.loopEndSec.load());
-        to.loopActive.store(from.loopActive.load());
+            context.controls.push_back({destination, control,
+                transitionEngineValue(source, sourceOutgoing, role, control)});
+        context.controls.push_back({destination, ControlId::Trim, from.trim.load()});
+        context.decks[destination] = {from.preservePitch.load(), from.loopActive.load(),
+            from.cuePointSec.load(), from.loopStartSec.load(), from.loopEndSec.load()};
+    }
+    return context;
+}
+
+void applyTransitionPlaybackContext(const TransitionPlaybackContext& context,
+                                    ControlBus& bus, AudioEngine& target)
+{
+    for (const auto& control : context.controls) bus.dispatch(control, Origin::System);
+    for (int i = 0; i < 2; ++i) {
+        auto& deck = target.deck(i);
+        const auto& saved = context.decks[i];
+        deck.preservePitch.store(saved.keyLock);
+        deck.cuePointSec.store(saved.cue);
+        deck.loopStartSec.store(saved.loopStart);
+        deck.loopEndSec.store(saved.loopEnd);
+        deck.loopActive.store(saved.loopActive);
     }
 }
 

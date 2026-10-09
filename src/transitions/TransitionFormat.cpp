@@ -418,6 +418,7 @@ bool portableTimelineControlAllowed(ControlId control)
     case ControlId::Trim:
     case ControlId::CrossfaderEnabled:
     case ControlId::TonePlayEnable:
+    case ControlId::BeatSync:
     case ControlId::Count:
         return false;
     default:
@@ -764,15 +765,28 @@ void ensurePortableDefaults(GvtFile& file)
     }
     if (file.tonePlay && !file.requirements.contains("tone-play.v1"))
         file.requirements.append("tone-play.v1");
+    if (file.tonePlay && file.tonePlay->vocalsOnly &&
+        !file.requirements.contains("tone-play-stem-source.v1"))
+        file.requirements.append("tone-play-stem-source.v1");
     if (file.tonePlay && file.tonePlay->sustain &&
         !file.requirements.contains("tone-play-sustain.v1"))
         file.requirements.append("tone-play-sustain.v1");
     if (file.tonePlay && file.tonePlay->effects &&
         !file.requirements.contains("tone-play-effects.v1"))
         file.requirements.append("tone-play-effects.v1");
+    if (file.tonePlay && file.tonePlay->sustain && file.tonePlay->sustain->pitchGlide &&
+        !file.requirements.contains("tone-play-glide.v1"))
+        file.requirements.append("tone-play-glide.v1");
+    if (file.tonePlay && file.tonePlay->sustain && file.tonePlay->sustain->pitchGlide &&
+        file.tonePlay->sustain->pitchGlide->delay > 0 &&
+        !file.requirements.contains("tone-play-glide-delay.v1"))
+        file.requirements.append("tone-play-glide-delay.v1");
     if (!file.transitionLoops.empty() &&
         !file.requirements.contains(QStringLiteral("temporary-loops.v1")))
         file.requirements.append(QStringLiteral("temporary-loops.v1"));
+    if (file.tonePlay && file.tonePlay->sustain && file.tonePlay->sustain->continueVocalFromBeat &&
+        !file.requirements.contains("tone-play-vocal-continuation.v1"))
+        file.requirements.append("tone-play-vocal-continuation.v1");
     if (file.endBeat.has_value() &&
         !file.requirements.contains(QStringLiteral("timeline-end.v1")))
         file.requirements.append(QStringLiteral("timeline-end.v1"));
@@ -983,6 +997,10 @@ bool transitionParse(const QString& text, GvtFile& out, QString* error,
                                     QStringLiteral("timeline-end.v1"),
                                     QStringLiteral("tone-play.v1"),
                                     QStringLiteral("tone-play-sustain.v1"),
+                                    QStringLiteral("tone-play-glide.v1"),
+                                    QStringLiteral("tone-play-glide-delay.v1"),
+                                    QStringLiteral("tone-play-vocal-continuation.v1"),
+                                    QStringLiteral("tone-play-stem-source.v1"),
                                     QStringLiteral("tone-play-effects.v1")};
     for (const QString& requirement : file.requirements)
         if (!supported.contains(requirement))
@@ -1477,9 +1495,30 @@ bool transitionParse(const QString& text, GvtFile& out, QString* error,
         if (error) *error = "performance.tone_play.sustain requires capability tone-play-sustain.v1";
         return false;
     }
+    if (file.tonePlay && file.tonePlay->vocalsOnly &&
+        !file.requirements.contains("tone-play-stem-source.v1")) {
+        if (error) *error = "Vocals-only tone play requires capability tone-play-stem-source.v1";
+        return false;
+    }
     if (file.tonePlay && file.tonePlay->effects &&
         !file.requirements.contains("tone-play-effects.v1")) {
         if (error) *error = "performance.tone_play.effects requires capability tone-play-effects.v1";
+        return false;
+    }
+    if (file.tonePlay && file.tonePlay->sustain && file.tonePlay->sustain->pitchGlide &&
+        !file.requirements.contains("tone-play-glide.v1")) {
+        if (error) *error = "performance.tone_play.sustain.pitch_glide requires capability tone-play-glide.v1";
+        return false;
+    }
+    if (file.tonePlay && file.tonePlay->sustain && file.tonePlay->sustain->pitchGlide &&
+        file.tonePlay->sustain->pitchGlide->delay > 0 &&
+        !file.requirements.contains("tone-play-glide-delay.v1")) {
+        if (error) *error = "performance.tone_play.sustain.pitch_glide.delay_beats requires capability tone-play-glide-delay.v1";
+        return false;
+    }
+    if (file.tonePlay && file.tonePlay->sustain && file.tonePlay->sustain->continueVocalFromBeat &&
+        !file.requirements.contains("tone-play-vocal-continuation.v1")) {
+        if (error) *error = "Vocal continuation requires capability tone-play-vocal-continuation.v1";
         return false;
     }
     if (file.endBeat.has_value()) {

@@ -305,7 +305,7 @@ std::optional<ControlEvent> Flx4Mapping::parse(
             return std::nullopt;
         case kBeatSyncNote:
             if (pressed)
-                return ControlEvent {deck, ControlId::TempoSync, 1.0};
+                return ControlEvent {deck, ControlId::BeatSync, 1.0};
             return std::nullopt;
         case kTempoRangeNote:
             if (pressed)

@@ -133,10 +133,14 @@ int main()
     CHECK(!mapping.parse(
         std::array<unsigned char, 3> {0x96, 0x46, 0x00}));
 
-    // Physical BEAT SYNC is the app's one-shot, phase-only sync action.
-    checkEvent(mapping.parse(
-                   std::array<unsigned char, 3> {0x90, 0x58, 0x7F}),
-               0, ControlId::TempoSync);
+    // BEAT SYNC matches the other deck's BPM and phase on either deck.
+    for (int deck = 0; deck < 2; ++deck) {
+        const auto status = static_cast<unsigned char>(0x90 + deck);
+        checkEvent(mapping.parse(std::array<unsigned char, 3>{status, 0x58, 0x7F}),
+                   deck, ControlId::BeatSync);
+        CHECK(!mapping.parse(std::array<unsigned char, 3>{status, 0x58, 0x00}));
+        CHECK(!mapping.parse(std::array<unsigned char, 3>{static_cast<unsigned char>(0x80+deck), 0x58, 0x7F}));
+    }
 
     // The FLX4 reports SHIFT + BEAT SYNC as its dedicated tempo-range note.
     // The host cycles the deck through Serato's 8/16/50% choices.

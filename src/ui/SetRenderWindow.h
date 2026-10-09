@@ -26,20 +26,28 @@ public:
     void exportTo(const QString& path);
     void showRecording(const QString& path);
     void enableLiveQueue(LiveSetSession* session);
+    void playSelected(bool transition=false);
+    bool exportRunning() const { return watcher_.isRunning(); }
+    SetRenderRequest snapshot() const;
+    bool applyRequest(const SetRenderRequest&, QString* error);
+    bool saveSetTo(const QString& path, QString* error, bool overwrite=false) const;
 signals:
+    void liveViewRequested();
     void exportFinished(const QString& path, bool success);
 protected:
     void closeEvent(QCloseEvent* event) override;
 private:
+    bool commitEdit(const SetRenderRequest& previous);
+    void playRow(int row, bool transition, bool incoming=false);
     void refreshAvailable();
     void refreshQueue();
-    void addChecked();
-    void moveSelected(int delta);
+    void refreshFadeBoundaries();
+    void addTransition(int availableRow, int insertionRow);
+    void moveTransition(int sourceRow, int insertionRow);
     void fromSongList();
     void chooseAssets();
     void prepareStems();
     void saveSet();
-    SetRenderRequest snapshot() const;
     TrackLibrary* library_;
     TransitionStore* store_;
     StemSeparator* stems_;
@@ -53,6 +61,7 @@ private:
     QTableWidget* availableTable_;
     QTableWidget* queue_;
     QLabel* status_;
+    QLabel* suggestions_;
     QProgressBar* progress_;
     QPushButton* export_;
     QPushButton* cancel_;
@@ -61,6 +70,7 @@ private:
     QFutureWatcher<SetRenderResult> watcher_;
     std::shared_ptr<std::atomic<bool>> cancelled_;
     QString completedPath_;
+    bool queueReady_=false;
     LiveSetSession* live_=nullptr;
     QLabel* liveStatus_=nullptr;
     QPushButton* liveStart_=nullptr;

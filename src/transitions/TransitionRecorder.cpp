@@ -95,6 +95,27 @@ TransitionRecorder::TransitionRecorder(ControlBus* bus, AudioEngine* engine,
         // Only human origins are recorded — never Replay or System.
         if (origin != Origin::Ui && origin != Origin::Midi) return;
 
+        if (e.id == ControlId::BeatSync) {
+            if (e.deck < 0 || e.deck >= kNumDecks || !std::isfinite(e.value) ||
+                e.value <= 0 || im.engine->exclusivePreviewActive()) return;
+            const Deck& target = im.engine->deck(e.deck);
+            const Deck& other = im.engine->deck(1 - e.deck);
+            if (!target.track() || !other.track()) return;
+            const double bpm = other.effectiveBpm();
+            if (bpm <= 0 || !std::isfinite(bpm) ||
+                std::abs(target.effectiveBpm() - bpm) > 1e-9) return;
+            // A sync tap is a discrete tempo assignment. The transient gesture
+            // hint prevents coalescing/thinning it into a fader glide; it is
+            // cleared below before producing the portable recording.
+            GvtEvent tempo{std::max(0.0, beat), roleForDeck(e.deck, im.fromDeck),
+                           ControlId::Tempo, target.tempoRatio.load(), Curve::Step};
+            tempo.gestureControl = ControlId::BeatSync;
+            im.events.push_back(tempo);
+            im.events.push_back({tempo.beat, tempo.role, ControlId::TempoSync, 1.0, Curve::Step});
+            emit eventCaptured(int(im.events.size()));
+            return;
+        }
+
         // Performance-pad controls are host gesture hints rather than audio
         // events. Preserve the selected layer and attach it to the immediately
         // following audible state change so Tutorial can teach the button that
@@ -125,6 +146,7 @@ TransitionRecorder::TransitionRecorder(ControlBus* bus, AudioEngine* engine,
             e.id == ControlId::Trim ||
             e.id == ControlId::Crossfader ||
             e.id == ControlId::CrossfaderEnabled ||
+            e.id == ControlId::BeatSync ||
             e.id == ControlId::TonePlayEnable)
             return;
 
@@ -406,8 +428,13 @@ GvtFile TransitionRecorder::finish() {
         thinRun(segment);
     }
 
-    for (size_t i = 0; i < im.events.size(); ++i)
-        if (keep[i]) f.events.push_back(im.events[i]);
+    for (size_t i = 0; i < im.events.size(); ++i) {
+        if (!keep[i]) continue;
+        auto event = im.events[i];
+        if (event.gestureControl == ControlId::BeatSync)
+            event.gestureControl = ControlId::Count;
+        f.events.push_back(event);
+    }
 
     // Hot-cue events only name a pad. Capture the pad's actual track beat so
     // Tutorial can verify that a later library/controller setup points to the
@@ -438,18 +465,16 @@ GvtFile TransitionRecorder::finish() {
     // controls remain at 0.001 because that is their actual UI resolution.
     auto q = [](double v, double step) { return std::round(v / step) * step; };
     constexpr double kPrecise = 0.000001;
-    f.from.bpm = q(f.from.bpm, kPrecise);
-    f.to.bpm = q(f.to.bpm, kPrecise);
+    // BPM and tempo ratios retain their full precision: rounding a matched
+    // ratio introduces drift when replayed against its native BPM.
     f.from.durationSec = q(f.from.durationSec, 0.01);
     f.to.durationSec = q(f.to.durationSec, 0.01);
     f.anchorFromBeat = q(f.anchorFromBeat, kPrecise);
     f.anchorToBeat = q(f.anchorToBeat, kPrecise);
-    f.masterBpm = q(f.masterBpm, kPrecise);
     const auto quantizeState = [&q](GvtInitialState& state) {
         constexpr double precise = 0.000001;
         state.positionBeat = q(state.positionBeat, precise);
         state.cueBeat = q(state.cueBeat, precise);
-        state.tempoRatio = q(state.tempoRatio, precise);
         state.fader = q(state.fader, 0.001);
         state.trim = q(state.trim, 0.001);
         state.eqLow = q(state.eqLow, 0.001);
@@ -479,8 +504,7 @@ GvtFile TransitionRecorder::finish() {
     }
     for (GvtEvent& e : f.events) {
         e.beat = q(e.beat, kPrecise);
-        e.value = q(e.value,
-                    e.control == ControlId::Tempo ? kPrecise : 0.001);
+        if (e.control != ControlId::Tempo) e.value = q(e.value, 0.001);
     }
     double finalEndBeat = authoredEndBeat;
     for (const GvtEvent& event : f.events)

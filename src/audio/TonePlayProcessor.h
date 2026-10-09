@@ -12,7 +12,8 @@ class TonePlayProcessor {
     TonePlayProcessor();
     ~TonePlayProcessor();
     bool prepare(const TrackData &source, const TonePlayPattern &pattern, double startSeconds,
-                 double endSeconds, double anchorSeconds, QString *error);
+                 double endSeconds, double anchorSeconds, QString *error,
+                 const StemSet *stems = nullptr);
     void clear(); // GUI thread, drains readers before freeing prepared audio
     void enable(bool value) noexcept { enabled_.store(value); }
     double beat() const noexcept { return publishedBeat_.load(); }

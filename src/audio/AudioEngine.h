@@ -94,6 +94,7 @@ public:
     // (int16 -> float) instead of TrackData::pcm.
     void attachStems(StemSetPtr stems);
     bool stemsAttached() const;
+    StemSetPtr preparedStems() const; // GUI thread only; retains immutable source for sampler preparation
     std::atomic<float> stemVocals { 1.0f }, stemMelody { 1.0f },
                        stemBass   { 1.0f }, stemDrums  { 1.0f };
 
@@ -158,6 +159,10 @@ public:
     std::atomic<float> headphoneMix { 0.0f };     // 0 = CUE, 1 = MASTER
 
     bool headphoneOutputAvailable() const;
+    // Separate preparation/cue device: empty = automatic FLX4, "__muted__" = mute.
+    bool switchPreparationOutput(const QString& preferredName, QString* error = nullptr);
+    QString preparationOutputPreference() const;
+    QString preparationOutputName() const;
     float headphoneSignalLevel() const;
     // Low-level diagnostic routed only to the FLX4 phones bus (outputs 3/4).
     // It never enters MASTER or a transition/master recording.
@@ -188,8 +193,8 @@ public:
     bool exclusivePreviewActive() const;
 
     // Queue audio alone owns MASTER. Normal decks and editor audition are
-    // sent to PHONES, never mixed into the program. Requires a separate cue
-    // output at entry. Losing it mutes preparation, never reroutes to MASTER.
+    // sent to the preparation output, never mixed into the program. The cue
+    // output is optional. Losing it mutes preparation, never reroutes to MASTER.
     bool acquireLiveProgram(AudioPreviewSource* source, QString* error = nullptr);
     bool releaseLiveProgram(AudioPreviewSource* source, QString* error = nullptr);
     bool liveProgramActive() const;

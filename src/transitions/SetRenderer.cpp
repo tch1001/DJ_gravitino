@@ -32,6 +32,7 @@ QString stemDirectory(const SetRenderRequest& r, const TrackData& t) {
     return root + '/' + t.fingerprint.section(':', -1);
 }
 bool needsStems(const GvtFile& f, Role role) {
+    if (role == Role::FromDeck && tonePlayNeedsVocalStems(f.tonePlay)) return true;
     const auto& s = role == Role::FromDeck ? f.initialFrom : f.initialTo;
     if (f.initialComplete && s.captured &&
         (s.stemVocals < .999 || s.stemMelody < .999 || s.stemBass < .999 || s.stemDrums < .999)) return true;
@@ -62,9 +63,18 @@ double finalIncomingBpm(const GvtFile& f) {
     double bpm = f.to.bpm * (f.initialTo.captured ? f.initialTo.tempoRatio : 1.0);
     for (const auto& e : f.events) {
         if (e.role == Role::ToDeck && e.control == ControlId::Tempo) bpm = f.to.bpm * e.value;
-        if (e.role == Role::ToDeck && e.control == ControlId::TempoSync) bpm = f.masterBpm;
     }
     return bpm;
+}
+SetEqValues finalIncomingEq(const GvtFile& f) {
+    SetEqValues values=f.initialTo.captured ? SetEqValues{f.initialTo.eqLow,f.initialTo.eqMid,f.initialTo.eqHigh}
+                                         : SetEqValues{.5,.5,.5};
+    for(const auto& event:f.events) if(event.role==Role::ToDeck) {
+        if(event.control==ControlId::EqLow) values[0]=event.value;
+        if(event.control==ControlId::EqMid) values[1]=event.value;
+        if(event.control==ControlId::EqHigh) values[2]=event.value;
+    }
+    return values;
 }
 QJsonObject readJson(const QString& path, QString* error) {
     QFile f(path);
@@ -130,9 +140,22 @@ TrackDataPtr setAssetProfile(const TrackData& s)
     p->bpm=s.bpm; p->firstBeatSec=s.firstBeatSec; p->canonicalBeatOffset=s.canonicalBeatOffset;
     p->fingerprint=s.fingerprint; p->structureFingerprint=s.structureFingerprint;
     p->assetSha256=s.assetSha256; p->songId=s.songId;
+    p->camelotKey=s.camelotKey; p->keyName=s.keyName;
     std::copy(std::begin(s.hotCues), std::end(s.hotCues), std::begin(p->hotCues));
     std::copy(std::begin(s.savedLoops), std::end(s.savedLoops), std::begin(p->savedLoops));
     return p;
+}
+
+TrackDataPtr decodeSetAsset(const TrackData& profile, QString* error)
+{
+    return decodeAsset(profile, error);
+}
+
+StemSetPtr decodeSetStems(const QString& root, const TrackData& track, QString* error)
+{
+    SetRenderRequest request;
+    request.stemsRoot = root;
+    return decodeStems(request, track, error);
 }
 
 std::vector<TrackDataPtr> readSetCatalog(const QString& requested, QString* error)
@@ -205,101 +228,155 @@ SetEqValues setEqRampValues(double elapsed,double duration,
     return result;
 }
 
+namespace {
+struct SetSongEndpoint { size_t edge; bool from; };
+std::vector<SetSongEndpoint> songEndpoints(const SetRenderRequest& r,
+    std::vector<size_t>* outgoing=nullptr, std::vector<size_t>* incoming=nullptr) {
+    std::vector<SetSongEndpoint> songs;
+    SongCatalog catalog(r.catalogPath);
+    for (size_t i=0;i<r.transitions.size();++i) {
+        bool joined=false;
+        if(i>0) {
+            const auto& previous=r.transitions[i-1];
+            const auto& next=r.transitions[i];
+            const auto a=catalog.songIdForEndpoint(previous.id,false);
+            const auto b=catalog.songIdForEndpoint(next.id,true);
+            joined=(!a.isEmpty() && a==b) ||
+                (!previous.to.fingerprint.isEmpty() && previous.to.fingerprint==next.from.fingerprint);
+            if(!joined) for(const auto& t:r.assets)
+                if(t && matches(previous,false,*t,catalog) && matches(next,true,*t,catalog)) { joined=true; break; }
+        }
+        if(!joined) songs.push_back({i,true});
+        if(outgoing) outgoing->push_back(songs.size()-1);
+        songs.push_back({i,false});
+        if(incoming) incoming->push_back(songs.size()-1);
+    }
+    return songs;
+}
+}
+
 SetRenderPlan planTransitionSet(const SetRenderRequest& r)
 {
     SetRenderPlan plan;
     if (r.transitions.empty() || r.transitions.size()>200) {
         plan.errors << "Select between 1 and 200 transitions."; return plan;
     }
+    const auto endpoints=songEndpoints(r,&plan.outgoingTracks,&plan.incomingTracks);
+    plan.restartBefore.resize(r.transitions.size(),false);
     SongCatalog catalog(r.catalogPath);
-    for (size_t index=0; index<=r.transitions.size(); ++index) {
-        const auto& f=r.transitions[index==0 ? 0 : index-1];
-        const bool from=index==0;
-        const auto ref=from ? f.from : f.to;
+    for (size_t index=0; index<endpoints.size(); ++index) {
+        const auto endpoint=endpoints[index];
+        const auto& f=r.transitions[endpoint.edge];
+        const auto& ref=endpoint.from ? f.from : f.to;
         std::vector<TrackDataPtr> candidates;
-        for (const auto& t:r.assets) {
-            if (!t || !QFileInfo::exists(t->filePath) || !matches(f,from,*t,catalog)) continue;
-            if (index<r.transitions.size() && !matches(r.transitions[index],true,*t,catalog)) continue;
-            if (int(index)<r.assetPaths.size() && !r.assetPaths[int(index)].isEmpty() &&
-                QFileInfo(t->filePath).absoluteFilePath()!=QFileInfo(r.assetPaths[int(index)]).absoluteFilePath()) continue;
+        for(const auto& t:r.assets) {
+            if(!t || !QFileInfo::exists(t->filePath) || !matches(f,endpoint.from,*t,catalog)) continue;
+            if(!endpoint.from && endpoint.edge+1<r.transitions.size() &&
+                plan.outgoingTracks[endpoint.edge+1]==index && !matches(r.transitions[endpoint.edge+1],true,*t,catalog)) continue;
             candidates.push_back(t);
         }
-        if (candidates.size()!=1) {
+        std::erase_if(candidates,[&](const auto& t) {
+            return int(index)<r.assetPaths.size() && !r.assetPaths[int(index)].isEmpty() &&
+                QFileInfo(t->filePath).absoluteFilePath()!=QFileInfo(r.assetPaths[int(index)]).absoluteFilePath();
+        });
+        if(candidates.size()!=1) {
             plan.errors << QString("Song %1 (%2): %3").arg(index+1).arg(ref.title,
-                candidates.empty() ? "no compatible local asset / disconnected transition chain" :
-                "multiple compatible files — choose its audio asset");
+                candidates.empty() ? "no compatible local asset" : "multiple compatible files — choose its audio asset");
             plan.tracks.push_back({}); continue;
         }
         plan.tracks.push_back(candidates.front());
         const auto& t=*candidates.front();
-        if (!std::isfinite(t.bpm) || t.bpm<=0 || !std::isfinite(t.durationSec) || t.durationSec<=0)
+        if(!std::isfinite(t.bpm) || t.bpm<=0 || !std::isfinite(t.durationSec) || t.durationSec<=0)
             plan.errors << "Invalid local beat grid: " + t.title;
-        const bool stems=(index>0 && needsStems(r.transitions[index-1],Role::ToDeck)) ||
-            (index<r.transitions.size() && needsStems(r.transitions[index],Role::FromDeck));
-        if (stems && !cachedStems(r,t)) plan.errors << "Prepare stems before export: " + t.title;
+        bool requiresStems=needsStems(f,endpoint.from ? Role::FromDeck : Role::ToDeck);
+        if(!endpoint.from && endpoint.edge+1<r.transitions.size() && plan.outgoingTracks[endpoint.edge+1]==index)
+            requiresStems=requiresStems || needsStems(r.transitions[endpoint.edge+1],Role::FromDeck);
+        if(requiresStems && !cachedStems(r,t)) {
+            plan.missingStemTracks.push_back(index);
+            plan.errors << "Prepare stems before playback/export: " + t.title;
+        }
     }
-    if (!plan.errors.isEmpty()) return plan;
-    double previousBeat=0, entranceBpm=r.transitions.front().masterBpm;
-    for (size_t i=0; i<r.transitions.size(); ++i) {
+    if(!plan.errors.isEmpty()) return plan;
+    double previousSeconds=0, entranceBpm=r.transitions.front().masterBpm;
+    for(size_t i=0;i<r.transitions.size();++i) {
         const auto& f=r.transitions[i];
+        const auto outIndex=plan.outgoingTracks[i], inIndex=plan.incomingTracks[i];
+        const auto& out=*plan.tracks[outIndex];
         GvtFile parsed; QString error;
-        if (!transitionParse(transitionSerialize(f),parsed,&error) || !parsed.unsupportedRequirements.isEmpty()) {
+        if(!transitionParse(transitionSerialize(f),parsed,&error) || !parsed.unsupportedRequirements.isEmpty()) {
             plan.errors << f.name + ": " + (error.isEmpty() ? "unsupported required capabilities" : error); continue;
         }
         std::vector<GvtEvent> events;
-        if (!resolveTransitionPlaybackEvents(f,plan.tracks[i],plan.tracks[i+1],events,&error)) {
+        if(!resolveTransitionPlaybackEvents(f,plan.tracks[outIndex],plan.tracks[inIndex],events,&error)) {
             plan.errors << f.name + ": " + error; continue;
         }
-        const auto& out=*plan.tracks[i];
-        if (f.tonePlay && f.tonePlay->enabled) {
+        if(f.tonePlay && f.tonePlay->enabled) {
             const double a=out.secAtCanonicalBeat(f.tonePlay->sourceStartBeat);
             const double b=out.secAtCanonicalBeat(f.tonePlay->sourceEndBeat);
-            if (!std::isfinite(a) || !std::isfinite(b) || a<0 || b>out.durationSec ||
-                b<=a || b-a>8.0+1e-9)
+            if(!std::isfinite(a) || !std::isfinite(b) || a<0 || b>out.durationSec || b<=a || b-a>8.0+1e-9)
                 plan.errors << f.name + ": tone-play snippet must be inside the outgoing audio and at most eight seconds.";
         }
-        if (i==0) previousBeat=transitionBeatAtSec(f,out,0);
         const double anchorSeconds=transitionSecAtBeat(f,out,f.anchorFromBeat);
-        if (anchorSeconds<0 || anchorSeconds>=out.durationSec || f.anchorFromBeat<previousBeat-0.02)
-            plan.errors << f.name + ": outgoing entry is outside the audio or has already passed after the previous transition.";
-        const double gap=f.anchorFromBeat-previousBeat;
-        if (gap<0.02 && std::fabs(entranceBpm-f.masterBpm)>0.02)
-            plan.errors << f.name + ": no solo section remains for the requested BPM ramp.";
+        if(anchorSeconds<0 || anchorSeconds>=out.durationSec)
+            plan.errors << f.name + ": outgoing entry is outside the audio.";
+        const bool disconnected=i>0 && outIndex!=plan.incomingTracks[i-1];
+        const bool passed=i>0 && !disconnected && anchorSeconds<previousSeconds-.02*60/out.bpm;
+        bool eqChange=false;
+        if(i>0 && f.initialFrom.captured) {
+            const auto previousEq=finalIncomingEq(r.transitions[i-1]);
+            const SetEqValues nextEq{f.initialFrom.eqLow,f.initialFrom.eqMid,f.initialFrom.eqHigh};
+            for(size_t band=0;band<3;++band) if(std::fabs(previousEq[band]-nextEq[band])>1e-6) eqChange=true;
+        }
+        const bool noRamp=i>0 && !disconnected && anchorSeconds-previousSeconds<.02*60/out.bpm &&
+                          (std::fabs(entranceBpm-f.masterBpm)>.02 || eqChange);
+        if(disconnected || passed || noRamp) {
+            plan.restartBefore[i]=true;
+            const auto& previous=*plan.tracks[plan.incomingTracks[i-1]];
+            plan.estimatedSeconds+=std::max(0.0,previous.durationSec-previousSeconds)*previous.bpm/entranceBpm;
+            plan.warnings << f.name + ": fade previous song to silence, then fade in " + out.title + " from its start (no overlap).";
+            previousSeconds=0; entranceBpm=f.masterBpm;
+        }
+        const double gap=std::max(0.0,anchorSeconds-previousSeconds)*out.bpm/60;
         plan.estimatedSeconds+=setTempoRampSeconds(gap,entranceBpm,f.masterBpm);
         const double end=transitionGraphEffectiveEndBeat(f);
         plan.estimatedSeconds+=end*60/f.masterBpm;
-        const auto trace=buildTransitionTransportTrace(f,plan.tracks[i],plan.tracks[i+1],end);
+        const auto trace=buildTransitionTransportTrace(f,plan.tracks[outIndex],plan.tracks[inIndex],end);
         const auto incoming=trace.positionAt(Role::ToDeck,end);
-        if (!incoming || !incoming->audible || !incoming->loopId.isEmpty())
+        if(!incoming || !incoming->audible || !incoming->loopId.isEmpty())
             plan.errors << f.name + ": incoming song does not finish playing freely (stopped or still looping).";
-        else {
-            const auto& nextFile=i+1<r.transitions.size() ? r.transitions[i+1] : f;
-            const auto& track=*plan.tracks[i+1];
-            previousBeat=transitionBeatAtSec(nextFile,track,track.secAtCanonicalBeat(incoming->sourceBeat));
-        }
+        else previousSeconds=plan.tracks[inIndex]->secAtCanonicalBeat(incoming->sourceBeat);
         entranceBpm=finalIncomingBpm(f);
-        if (!std::isfinite(entranceBpm) || entranceBpm<=0) plan.errors << f.name + ": invalid exit BPM.";
+        if(!std::isfinite(entranceBpm) || entranceBpm<=0) plan.errors << f.name + ": invalid exit BPM.";
     }
     const auto& last=*plan.tracks.back();
-    const auto& lastFile=r.transitions.back();
-    const double end=transitionBeatAtSec(lastFile,last,last.durationSec);
-    plan.estimatedSeconds+=std::max(0.0,end-previousBeat)*60/entranceBpm;
-    if (plan.estimatedSeconds>5.5*3600) plan.errors << "Set is too long for standard 16-bit stereo WAV (4 GiB limit).";
+    plan.estimatedSeconds+=std::max(0.0,last.durationSec-previousSeconds)*last.bpm/entranceBpm;
+    if(plan.estimatedSeconds>5.5*3600) plan.errors << "Set is too long for standard 16-bit stereo WAV (4 GiB limit).";
     return plan;
 }
 
-bool setSongNeedsStems(const SetRenderRequest& r,size_t i) {
-    return (i>0 && i<=r.transitions.size() && needsStems(r.transitions[i-1],Role::ToDeck)) ||
-        (i<r.transitions.size() && needsStems(r.transitions[i],Role::FromDeck));
+bool setSongNeedsStems(const SetRenderRequest& r,size_t index) {
+    std::vector<size_t> outgoing,incoming;
+    songEndpoints(r,&outgoing,&incoming);
+    for(size_t i=0;i<r.transitions.size();++i)
+        if((outgoing[i]==index && needsStems(r.transitions[i],Role::FromDeck)) ||
+           (incoming[i]==index && needsStems(r.transitions[i],Role::ToDeck))) return true;
+    return false;
 }
-std::vector<TrackDataPtr> setAssetCandidates(const SetRenderRequest& r,size_t i) {
+std::vector<TrackDataPtr> setAssetCandidates(const SetRenderRequest& r,size_t index) {
     std::vector<TrackDataPtr> result;
-    if (r.transitions.empty() || i>r.transitions.size()) return result;
+    std::vector<size_t> outgoing,incoming;
+    const auto endpoints=songEndpoints(r,&outgoing,&incoming);
+    if(index>=endpoints.size()) return result;
     SongCatalog catalog(r.catalogPath);
-    const auto& f=r.transitions[i==0 ? 0 : i-1];
-    for (const auto& t:r.assets)
-        if (t && QFileInfo::exists(t->filePath) && matches(f,i==0,*t,catalog) &&
-            (i==r.transitions.size() || matches(r.transitions[i],true,*t,catalog))) result.push_back(t);
+    for(const auto& t:r.assets) {
+        if(!t || !QFileInfo::exists(t->filePath)) continue;
+        bool compatible=true;
+        for(size_t i=0;i<r.transitions.size();++i) {
+            if(outgoing[i]==index && !matches(r.transitions[i],true,*t,catalog)) compatible=false;
+            if(incoming[i]==index && !matches(r.transitions[i],false,*t,catalog)) compatible=false;
+        }
+        if(compatible) result.push_back(t);
+    }
     return result;
 }
 
@@ -339,6 +416,8 @@ static SetRenderResult runTransitionSet(SetRenderRequest r,const QString& output
         };
         const auto require=[&](bool ok) { if (!ok) throw std::runtime_error(error.toStdString()); };
         std::array<float,512*2> buffer{};
+        qint64 fadeInRemaining=0, fadeInTotal=3*kSampleRate;
+        qint64 fadeTailRemaining=-1, fadeTailTotal=3*kSampleRate;
         const auto render=[&](int frames) {
             check();
             if (stream && stage != notifiedStage) {
@@ -346,6 +425,18 @@ static SetRenderResult runTransitionSet(SetRenderRequest r,const QString& output
                 if (stream->section) stream->section(writtenFrames, stage, songIndex);
             }
             engine.renderOffline(buffer.data(),frames);
+            for(int frame=0;frame<frames;++frame) {
+                double gain=1;
+                if(fadeInRemaining>0) {
+                    gain*=1.0-double(fadeInRemaining)/fadeInTotal;
+                    --fadeInRemaining;
+                }
+                if(fadeTailRemaining>=0) {
+                    gain*=std::clamp(double(std::max<qint64>(0,fadeTailRemaining-1))/fadeTailTotal,0.0,1.0);
+                    if(fadeTailRemaining>0) --fadeTailRemaining;
+                }
+                buffer[frame*2]*=gain; buffer[frame*2+1]*=gain;
+            }
             if (stream) {
                 if (!stream->write(buffer.data(),frames)) throw std::runtime_error("cancelled");
             } else require(writer.write(buffer.data(),frames,&error));
@@ -360,15 +451,14 @@ static SetRenderResult runTransitionSet(SetRenderRequest r,const QString& output
             check();
             auto t=decodeAsset(*plan.tracks[index],&error); require(bool(t));
             engine.deck(deck).loadTrack(t); engine.deck(deck).preservePitch.store(r.keyLock);
-            const bool stems=(index>0 && needsStems(r.transitions[index-1],Role::ToDeck)) ||
-                (index<r.transitions.size() && needsStems(r.transitions[index],Role::FromDeck));
+            const bool stems=setSongNeedsStems(r,index);
             if (stems) { auto s=decodeStems(r,*t,&error); require(bool(s)); engine.deck(deck).attachStems(s); }
         };
         load(0,0);
         bus.dispatch({0,ControlId::Tempo,r.transitions.front().masterBpm/engine.deck(0).track()->bpm},Origin::System);
         bus.dispatch({0,ControlId::Play,1},Origin::System);
         const auto solo=[&](int deck,double targetSeconds,double endBpm,size_t songIndex,
-                            const GvtInitialState* nextSetup=nullptr) {
+                            const GvtInitialState* nextSetup=nullptr, bool fadeEnd=false) {
             auto& d=engine.deck(deck); const auto t=d.track();
             if (!d.playing.load() || d.loopActive.load()) throw std::runtime_error("Cannot advance a stopped/looping song to its next transition.");
             const double sourceRemaining=targetSeconds-d.positionSec();
@@ -376,6 +466,10 @@ static SetRenderResult runTransitionSet(SetRenderRequest r,const QString& output
             const double startBpm=d.effectiveBpm();
             const double seconds=setTempoRampSeconds(std::max(0.0,sourceRemaining)*t->bpm/60,startBpm,endBpm);
             const qint64 total=qint64(std::llround(seconds*kSampleRate));
+            if(fadeEnd) {
+                fadeTailRemaining=total;
+                fadeTailTotal=std::max<qint64>(1,std::min<qint64>(total,3*kSampleRate));
+            }
             const qint64 start=writtenFrames;
             const double sourceStart=t->canonicalBeatAtSec(d.positionSec());
             const SetEqValues startEq{d.eqLow.load(),d.eqMid.load(),d.eqHigh.load()};
@@ -398,6 +492,7 @@ static SetRenderResult runTransitionSet(SetRenderRequest r,const QString& output
                 applyEq(setEqRampValues(mid,seconds,startEq,endEq));
                 render(frames); done+=frames;
             }
+            fadeTailRemaining=-1;
             bus.dispatch({deck,ControlId::Tempo,endBpm/t->bpm},Origin::System);
             // Reach the exact authored setup before PRIME applies it again.
             // No incoming audio or in-transition automation is modified here.
@@ -443,7 +538,7 @@ static SetRenderResult runTransitionSet(SetRenderRequest r,const QString& output
                     transitionSerialize(current)!=transitionSerialize(file)))
                     reason="New recipe changed: re-add it before appending.";
             }
-            if (reason.isEmpty() && size_t(songIndex)==r.transitions.size()) {
+            if (reason.isEmpty() && size_t(songIndex)==r.transitions.size() && !candidate.restartBefore[r.transitions.size()]) {
                 const auto& next=update->transitions[r.transitions.size()];
                 const auto track=engine.deck(outgoing).track();
                 if (transitionSecAtBeat(next,*track,next.anchorFromBeat) <= engine.deck(outgoing).positionSec()+1.0)
@@ -455,13 +550,19 @@ static SetRenderResult runTransitionSet(SetRenderRequest r,const QString& output
             }
             // An appended edge can newly require stems on the existing final
             // song. Attach before rendering its new solo/transition section.
-            if (setSongNeedsStems(*update,size_t(songIndex)) && !engine.deck(outgoing).stemsAttached()) {
+            if (setSongNeedsStems(*update,plan.incomingTracks.back()) && !engine.deck(outgoing).stemsAttached()) {
                 auto stems=decodeStems(*update,*engine.deck(outgoing).track(),&error);
                 if (!stems) {
                     if (stream->appendResult) stream->appendResult(false,error);
                     return false;
                 }
                 engine.deck(outgoing).attachStems(stems);
+            }
+            for(size_t n=plan.tracks.size();n<candidate.tracks.size();++n) {
+                const auto& t=candidate.tracks[n];
+                tracks.append(QJsonObject{{"title",t->title},{"artist",t->artist},
+                    {"asset_sha256",t->assetSha256},{"fingerprint",t->fingerprint},{"native_bpm",t->bpm},
+                    {"first_beat_seconds",t->firstBeatSec},{"canonical_beat_offset",t->canonicalBeatOffset}});
             }
             r=std::move(*update); plan=std::move(candidate);
             if (stream->appendResult) stream->appendResult(true,"Appended to the live queue.");
@@ -488,11 +589,30 @@ static SetRenderResult runTransitionSet(SetRenderRequest r,const QString& output
                 break;
             }
             const auto& f=r.transitions[i];
+            if(plan.restartBefore[i]) {
+                const auto previousIndex=plan.incomingTracks[i-1];
+                stage="Fade out: " + engine.deck(outgoing).track()->title;
+                solo(outgoing,engine.deck(outgoing).track()->durationSec,
+                     engine.deck(outgoing).effectiveBpm(),previousIndex,nullptr,true);
+                bus.dispatch({outgoing,ControlId::Stop,1},Origin::System);
+                bus.dispatch({outgoing,ControlId::Fader,0},Origin::System);
+                bus.dispatch({1-outgoing,ControlId::Stop,1},Origin::System);
+                bus.dispatch({1-outgoing,ControlId::Fader,0},Origin::System);
+                load(plan.outgoingTracks[i],outgoing);
+                for(auto id:{ControlId::Trim,ControlId::EqLow,ControlId::EqMid,ControlId::EqHigh,ControlId::Filter})
+                    bus.dispatch({outgoing,id,.5},Origin::System);
+                for(auto id:{ControlId::StemVocals,ControlId::StemMelody,ControlId::StemBass,ControlId::StemDrums,ControlId::Fader})
+                    bus.dispatch({outgoing,id,1},Origin::System);
+                bus.dispatch({outgoing,ControlId::FxOn,0},Origin::System);
+                bus.dispatch({outgoing,ControlId::Tempo,f.masterBpm/engine.deck(outgoing).track()->bpm},Origin::System);
+                bus.dispatch({outgoing,ControlId::Play,1},Origin::System);
+                fadeInRemaining=fadeInTotal;
+            }
             // Decode the next asset before producing the solo, not at its
             // exit, giving the realtime consumer its buffered audio to play.
-            load(i+1,1-outgoing);
-            stage="Playing " + plan.tracks[i]->title;
-            solo(outgoing,transitionSecAtBeat(f,*engine.deck(outgoing).track(),f.anchorFromBeat),f.masterBpm,i,&f.initialFrom);
+            load(plan.incomingTracks[i],1-outgoing);
+            stage="Playing " + plan.tracks[plan.outgoingTracks[i]]->title;
+            solo(outgoing,transitionSecAtBeat(f,*engine.deck(outgoing).track(),f.anchorFromBeat),f.masterBpm,plan.outgoingTracks[i],&f.initialFrom);
             stage=QString("Transition %1/%2: %3").arg(i+1).arg(r.transitions.size()).arg(f.name);
             prepareTransitionSetup(bus,engine,f,outgoing);
             positionTransitionPerform(engine,f,outgoing);
@@ -517,8 +637,8 @@ static SetRenderResult runTransitionSet(SetRenderRequest r,const QString& output
             player.abort();
             transitions.append(QJsonObject{{"id",f.id},{"name",f.name},{"start_frame",double(start)},
                 {"end_frame",double(writtenFrames)},{"start_seconds",double(start)/kSampleRate},
-                {"end_seconds",double(writtenFrames)/kSampleRate},{"outgoing_song_index",int(i)},
-                {"incoming_song_index",int(i+1)},{"transition_yaml",transitionSerialize(f)}});
+                {"end_seconds",double(writtenFrames)/kSampleRate},{"outgoing_song_index",int(plan.outgoingTracks[i])},
+                {"incoming_song_index",int(plan.incomingTracks[i])},{"transition_yaml",transitionSerialize(f)}});
             bus.dispatch({outgoing,ControlId::Stop,1},Origin::System);
             bus.dispatch({outgoing,ControlId::Fader,0},Origin::System);
             outgoing=1-outgoing;
@@ -528,7 +648,7 @@ static SetRenderResult runTransitionSet(SetRenderRequest r,const QString& output
             {"created_at",QDateTime::currentDateTimeUtc().toString(Qt::ISODate)},
             {"renderer","offline-set.v2"},{"key_lock",r.keyLock},{"crossfader",0.5},
             {"tracks",tracks},{"transitions",transitions},{"tempo_ramps",ramps},{"eq_ramps",eqRamps},
-            {"handoff_policy","Retire outgoing deck at authored transition end; linearly bridge BPM and EQ to the next setup during the solo section. Retain other incoming state."}};
+            {"handoff_policy","Retire outgoing at authored end; bridge BPM/EQ in chained solo sections. Disconnected or passed entries fade to silence at song end, then fade the next start in over three seconds, without overlap."}};
         check();
         if (!stream) { require(writer.finish(manifest,&error)); result.manifest=readRecordingManifest(output,&error); }
         result.completed=true;

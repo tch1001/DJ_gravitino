@@ -17,6 +17,7 @@ struct TonePlayProcessor::State {
     std::vector<float> pcm;
     std::vector<TonePlayNote> notes;
     std::vector<float> sustainPcm;
+    std::vector<float> sustainIntro;
     std::optional<TonePlaySustain> sustain;
     double sustainPosition = 0, sustainAge = 0, sustainRate = 1;
     bool sustainStarted = false;
@@ -43,7 +44,7 @@ void TonePlayProcessor::clear() {
     swapping_.store(false);
 }
 bool TonePlayProcessor::prepare(const TrackData &source, const TonePlayPattern &p, double start,
-                                double end, double anchor, QString *error) {
+                                double end, double anchor, QString *error, const StemSet *stems) {
     if (!validateTonePlay(p, error))
         return false;
     if (!std::isfinite(start) || !std::isfinite(end) || !std::isfinite(anchor) || start < 0 ||
@@ -64,6 +65,14 @@ bool TonePlayProcessor::prepare(const TrackData &source, const TonePlayPattern &
     }
     auto next = std::make_unique<State>();
     next->pcm.assign(source.pcm.begin() + begin * 2, source.pcm.begin() + finish * 2);
+    if (p.vocalsOnly) {
+        if (!stems || stems->vocals.size() < finish * 2) {
+            if (error) *error = "Prepare outgoing stems before using a vocals-only tone slice.";
+            return false;
+        }
+        for (size_t i = 0; i < next->pcm.size(); ++i)
+            next->pcm[i] = stems->vocals[begin * 2 + i] / 32768.0f;
+    }
     next->notes = p.notes;
     std::stable_sort(next->notes.begin(), next->notes.end(),
                      [](const auto &a, const auto &b) { return a.beat < b.beat; });
@@ -91,6 +100,19 @@ bool TonePlayProcessor::prepare(const TrackData &source, const TonePlayPattern &
     }
     if (p.sustain && p.sustain->enabled) {
         const auto &h = *p.sustain;
+        // Copy only the held voice from prepared vocals. Foreground one-shots
+        // retain their selected source, sound and gates.
+        std::vector<float> vocal;
+        if (h.continueVocalFromBeat) {
+            if (!stems || stems->vocals.size() < finish * 2) {
+                if (error) *error = "Prepare outgoing stems before continuing the vocal.";
+                return false;
+            }
+            vocal.resize(next->pcm.size());
+            for (size_t i = 0; i < vocal.size(); ++i)
+                vocal[i] = stems->vocals[begin * 2 + i] / 32768.0f;
+        }
+        const auto &heldSource = h.continueVocalFromBeat ? vocal : next->pcm;
         const auto loopStart = std::llround((h.loopStartBeat - p.sourceStartBeat) *
                                            60 / source.bpm * kSampleRate);
         const auto loopEnd = std::llround((h.loopEndBeat - p.sourceStartBeat) *
@@ -112,8 +134,27 @@ bool TonePlayProcessor::prepare(const TrackData &source, const TonePlayPattern &
             const double mix = double(blend) / fade;
             for (int ch = 0; ch < 2; ++ch)
                 next->sustainPcm[i * 2 + ch] = static_cast<float>(
-                    next->pcm[at * 2 + ch] * (1 - mix) +
-                    next->pcm[(loopStart + blend) * 2 + ch] * mix);
+                    heldSource[at * 2 + ch] * (1 - mix) +
+                    heldSource[(loopStart + blend) * 2 + ch] * mix);
+        }
+        if (h.continueVocalFromBeat) {
+            const auto first = std::llround((*h.continueVocalFromBeat - p.sourceStartBeat) *
+                                            60 / source.bpm * kSampleRate);
+            if (first < 0 || first >= loopEnd) {
+                if (error) *error = "Vocal continuation starts outside the decoded vowel.";
+                return false;
+            }
+            // Play the actual source forwards once; crossfade only at the first
+            // wrap, then join the same periodic cycle with no phase reset.
+            next->sustainIntro.resize((loopEnd - first) * 2);
+            for (long long at = first; at < loopEnd; ++at) {
+                const auto blend = std::max(0LL, at - (loopEnd - fade));
+                const double mix = double(blend) / fade;
+                for (int ch = 0; ch < 2; ++ch)
+                    next->sustainIntro[(at - first) * 2 + ch] = static_cast<float>(
+                        heldSource[at * 2 + ch] * (1 - mix) +
+                        heldSource[(loopStart + blend) * 2 + ch] * mix);
+            }
         }
         next->sustain = h;
         next->sustainRate = std::exp2((h.pitch - p.rootNote) / 12.0);
@@ -216,14 +257,36 @@ void TonePlayProcessor::render(float *out, float *original, int frames, double p
             s.beat < s.sustain->beat + s.sustain->duration) {
             const auto &h = *s.sustain;
             const auto count = static_cast<long long>(s.sustainPcm.size() / 2);
+            const auto intro = static_cast<long long>(s.sustainIntro.size() / 2);
+            const double elapsed = std::max(0.0, s.beat - h.beat);
+            const double rate = h.pitchGlide ?
+                std::exp2((tonePlaySustainPitch(h, elapsed) - s.root) / 12.0) : s.sustainRate;
             if (!s.sustainStarted) {
                 s.sustainStarted = true;
                 s.sustainAge = std::max(0.0, (s.beat - h.beat) / increment);
-                s.sustainPosition = std::fmod(s.sustainAge * s.sustainRate, double(count));
+                s.sustainPosition = s.sustainAge * s.sustainRate;
+                if (h.pitchGlide) {
+                    // Integrate the exponential playback rate for a late initial
+                    // entry. Ordinary sequential rendering keeps its live phase.
+                    const double duration = h.pitchGlide->duration;
+                    const double k = (h.pitchGlide->toPitch - h.pitch) * std::log(2.0) / (12 * duration);
+                    const double wait = std::min(elapsed, h.pitchGlide->delay);
+                    const double moving = std::max(0.0, elapsed - wait);
+                    const double ramp = std::min(moving, duration);
+                    const double area = std::abs(k) < 1e-12 ? ramp : std::expm1(k * ramp) / k;
+                    const double tail = std::max(0.0, moving - duration) * std::exp(k * duration);
+                    s.sustainPosition = s.sustainRate * (wait + area + tail) / increment;
+                }
+                if (!intro) s.sustainPosition = std::fmod(s.sustainPosition, double(count));
             }
-            const auto sample = s.resampler.sample(s.sustainPosition, s.sustainRate,
+            const auto sample = s.resampler.sample(s.sustainPosition, rate,
                 [&](double at) {
-                    const auto i = (static_cast<long long>(at) % count + count) % count;
+                    if (intro && at < 0) return std::array<float, 2>{};
+                    if (at >= 0 && at < intro) {
+                        const auto i = static_cast<long long>(at);
+                        return std::array<float, 2>{s.sustainIntro[i * 2], s.sustainIntro[i * 2 + 1]};
+                    }
+                    const auto i = ((static_cast<long long>(at) - intro) % count + count) % count;
                     return std::array<float, 2>{s.sustainPcm[i * 2], s.sustainPcm[i * 2 + 1]};
                 });
             const double envelope = std::clamp(std::min(
@@ -232,7 +295,8 @@ void TonePlayProcessor::render(float *out, float *original, int frames, double p
                     (h.releaseMs * kSampleRate / 1000)), 0.0, 1.0);
             for (int ch = 0; ch < 2; ++ch)
                 out[frame * 2 + ch] += static_cast<float>(sample[ch] * s.gain * h.gain * envelope * s.holdDuck);
-            s.sustainPosition = std::fmod(s.sustainPosition + s.sustainRate, double(count));
+            s.sustainPosition += rate;
+            if (!intro) s.sustainPosition = std::fmod(s.sustainPosition, double(count));
             s.sustainAge += 1;
         }
         s.beat += increment;

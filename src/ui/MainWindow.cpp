@@ -12,6 +12,10 @@
 #include "SetRenderWindow.h"
 #include "../transitions/LiveSetSession.h"
 #include <QCloseEvent>
+#include <QComboBox>
+#include <QStackedWidget>
+#include <QScrollArea>
+#include <QScrollBar>
 #include <QDir>
 #include "../analysis/BeatGridEditor.h"
 #include "../analysis/StemSeparator.h"
@@ -36,6 +40,7 @@
 #include <QVBoxLayout>
 
 #include <algorithm>
+#include "AppControl.h"
 
 namespace gvt {
 
@@ -57,7 +62,7 @@ MainWindow::MainWindow(ControlBus* bus, AudioEngine* engine,
                        MidiEngine* midi, MasterRecorder* rec,
                        StemSeparator* stems, QWidget* parent)
     : QMainWindow(parent), bus_(bus), engine_(engine), library_(library),
-      store_(store), midi_(midi), rec_(rec), stems_(stems)
+      store_(store), transitionRecorder_(recorder), transitionPlayer_(player), midi_(midi), rec_(rec), stems_(stems)
 {
     setWindowTitle(tr("Gravitino DJ"));
     setMinimumSize(1200, 720);
@@ -115,12 +120,15 @@ MainWindow::MainWindow(ControlBus* bus, AudioEngine* engine,
     deckRow->addWidget(deckA_, 1);
     deckRow->addWidget(mixer_, 0, Qt::AlignTop);
     deckRow->addWidget(deckB_, 1);
-    root->addLayout(deckRow);
+    deckWorkspaces_=new QStackedWidget(central); deckWorkspaces_->setObjectName("deckWorkspaces");
+    auto* prepHost=new QWidget(deckWorkspaces_); auto* prepLayout=new QVBoxLayout(prepHost);
+    prepLayout->setContentsMargins(0,0,0,0); prepLayout->setSpacing(4); prepLayout->addLayout(deckRow);
+    deckWorkspaces_->addWidget(prepHost); root->addWidget(deckWorkspaces_);
 
     // Row 2: full-width scrolling detail waveforms (A lane over B lane,
     // fixed center playhead).
     detailWave_ = new DetailWaveformView(engine_);
-    root->addWidget(detailWave_);
+    prepLayout->addWidget(detailWave_);
 
     // Lower workspace: Tutor opens only here, to the left of the three panels
     // it is allowed to narrow (transition controls, event sequence, library).
@@ -188,7 +196,13 @@ MainWindow::MainWindow(ControlBus* bus, AudioEngine* engine,
                     QStringLiteral("layout/tutorialWorkspaceSplitter"),
                     lowerWorkspaceSplitter_->saveState());
             });
-    root->addWidget(lowerWorkspaceSplitter_, 2);
+    auto* lowerScroll=new QScrollArea(central); lowerScroll->setObjectName("lowerWorkspaceScroll");
+    lowerScroll->setWidgetResizable(true); lowerScroll->setFrameShape(QFrame::NoFrame);
+    lowerScroll->setWidget(lowerWorkspaceSplitter_); lowerScroll->setMinimumHeight(120);
+    root->addWidget(lowerScroll, 2);
+    // Keep deck controls at their real minimum; scroll the preparation panels
+    // on compact laptop displays instead of overlapping transport/pad controls.
+    deckWorkspaces_->setMinimumHeight(prepHost->minimumSizeHint().height());
     transitionPanel_->setTutorialOverlayAnchor(tutorialRegion_);
 
     setCentralWidget(central);
@@ -256,14 +270,15 @@ MainWindow::MainWindow(ControlBus* bus, AudioEngine* engine,
     libraryToggleBtn_->setText(libraryVisible ? tr("HIDE LIBRARY ▾")
                                              : tr("SHOW LIBRARY ▴"));
     connect(libraryToggleBtn_, &QPushButton::clicked, this, [this] {
-        const bool show = !libraryWidget_->isVisible();
-        if (!show) {
+        auto* activeLibrary=deckWorkspaces_->currentIndex()==1 ? liveLibrary_ : libraryWidget_;
+        const bool show = !activeLibrary->isVisible();
+        if (!show && activeLibrary==libraryWidget_) {
             QSettings().setValue(
                 QStringLiteral("layout/transitionLibrarySplitter"),
                 lowerSplitter_->saveState());
         }
-        libraryWidget_->setVisible(show);
-        if (show) {
+        activeLibrary->setVisible(show);
+        if (show && activeLibrary==libraryWidget_) {
             const QByteArray state = QSettings().value(
                 QStringLiteral("layout/transitionLibrarySplitter"))
                                          .toByteArray();
@@ -405,39 +420,135 @@ MainWindow::MainWindow(ControlBus* bus, AudioEngine* engine,
     // whether a MIDI controller is connected.
     connect(engine_, &AudioEngine::outputDeviceChanged, this,
             [this](const QString&, bool) { updateAudioOutputLabel(); });
+    engine_->switchPreparationOutput(QSettings().value("audio/preparationOutput").toString());
+    auto* preparationMenu=settingsMenu->addMenu(tr("Preparation Output"));
+    preparationMenu->setToolTipsVisible(true);
+    connect(preparationMenu,&QMenu::aboutToShow,this,[this,preparationMenu] {
+        preparationMenu->clear();
+        const auto add=[this,preparationMenu](const QString& label,const QString& preference) {
+            auto* action=preparationMenu->addAction(label); action->setCheckable(true);
+            action->setChecked(engine_->preparationOutputPreference()==preference);
+            action->setEnabled(preference!=engine_->outputDeviceName());
+            connect(action,&QAction::triggered,this,[this,preference] {
+                QString error; engine_->switchPreparationOutput(preference,&error);
+                QSettings().setValue("audio/preparationOutput",engine_->preparationOutputPreference());
+                if(!error.isEmpty()) statusBar()->showMessage(error,8000);
+            });
+        };
+        add(tr("Automatic · FLX4 headphones"),QString());
+        add(tr("Muted"),QStringLiteral("__muted__")); preparationMenu->addSeparator();
+        for(const auto& device:engine_->availableOutputDevices()) add(device.name,device.name);
+    });
     transitionPanel_->setHardwareInputFrozen(midi_->hardwareInputFrozen());
     refreshHardwareStateUi();
 
     // Cross-widget wiring.
     store_->setSongCatalog(library_->songCatalog());
     liveSet_=new LiveSetSession(engine_,this);
+    auto* liveHost=new QWidget(deckWorkspaces_); auto* liveLayout=new QVBoxLayout(liveHost);
+    liveLayout->setContentsMargins(0,0,0,0); liveLayout->setSpacing(4);
+    auto* liveRow=new QHBoxLayout; liveRow->setSpacing(6);
+    for(int i=0;i<2;++i) {
+        liveDecks_[i]=new DeckWidget(i,liveSet_->liveBus(),liveSet_->liveEngine());
+        liveDecks_[i]->setObjectName(QString("liveDeckWidget%1").arg(i));
+    }
+    liveRow->addWidget(liveDecks_[0],1);
+    liveMixer_=new MixerWidget(liveSet_->liveBus());
+    liveRow->addWidget(liveMixer_,0,Qt::AlignTop);
+    liveRow->addWidget(liveDecks_[1],1); liveLayout->addLayout(liveRow);
+    auto* liveTransitionStatus=new QLabel(liveHost);
+    liveTransitionStatus->setObjectName("liveTransitionStatus");
+    liveTransitionStatus->setStyleSheet("color: #eead58; padding: 2px 6px;");
+    liveLayout->addWidget(liveTransitionStatus);
+    liveWave_=new DetailWaveformView(liveSet_->liveEngine()); liveLayout->addWidget(liveWave_);
+    for(auto* widget:liveHost->findChildren<QWidget*>()) if(!widget->objectName().isEmpty() && !widget->objectName().startsWith("live"))
+        widget->setObjectName("live_"+widget->objectName());
+    deckWorkspaces_->addWidget(liveHost);
+    auto* workspaceBar=new QHBoxLayout;
+    deckWorkspace_=new QComboBox(central); deckWorkspace_->setObjectName("deckWorkspace");
+    deckWorkspace_->addItems({tr("Preparation decks"),tr("Live queue decks")}); workspaceBar->addWidget(deckWorkspace_);
+    auto* currentSong=new QLabel(tr("Live queue is off"),central); currentSong->setObjectName("currentLiveSong");
+    currentSong->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred); workspaceBar->addWidget(currentSong,1);
+    auto* livePlay=new QPushButton(tr("Play selected"),central); livePlay->setObjectName("liveDeckPlay");
+    auto* livePause=new QPushButton(tr("Pause"),central);
+    auto* liveManual=new QPushButton(tr("Take control"),central); liveManual->setObjectName("liveDeckTakeControl");
+    auto* liveStop=new QPushButton(tr("Stop"),central);
+    livePause->setEnabled(false); liveStop->setEnabled(false);
+    auto* planButton=new QPushButton(tr("Play order…"),central);
+    for(auto* button:{livePlay,livePause,liveManual,liveStop,planButton}) workspaceBar->addWidget(button);
+    root->insertLayout(0,workspaceBar);
+    liveLibrary_=new LibraryWidget(library_,liveSet_->liveEngine(),store_,history_);
+    liveLibrary_->setObjectName("liveDeckLibrary"); lowerSplitter_->addWidget(liveLibrary_); liveLibrary_->hide();
+    liveLibrary_->setTransitionEditingEnabled(false);
+    for(auto* widget:liveLibrary_->findChildren<QWidget*>()) if(!widget->objectName().isEmpty()) widget->setObjectName("live_"+widget->objectName());
+    connect(deckWorkspace_,&QComboBox::currentIndexChanged,this,[this](int index){selectWorkspace(index==1);});
+    connect(liveSet_,&LiveSetSession::tracksChanged,this,[this](int deck) {
+        liveDecks_[deck]->trackChanged();
+        if(liveSet_->liveEngine()->deck(deck).preparedStems()) liveDecks_[deck]->setStemsReady();
+        liveWave_->update();
+    });
+    connect(liveSet_,&LiveSetSession::transitionMarkersChanged,this,&MainWindow::refreshLiveTransitionMarkers);
+    connect(liveLibrary_,&LibraryWidget::trackLoaded,this,[this](int deck) {
+        liveSet_->takeControl(false); liveDecks_[deck]->trackChanged(); liveWave_->update();
+    });
+    connect(liveLibrary_,&LibraryWidget::statusMessage,this,[this](const QString& text,int ms){statusBar()->showMessage(text,ms);});
+    connect(liveSet_,&LiveSetSession::changed,this,[this,currentSong,liveTransitionStatus,livePause,liveManual,liveStop] {
+        currentSong->setText(liveSet_->status()); currentSong->setToolTip(liveSet_->status());
+        liveTransitionStatus->setText(liveSet_->transitionStatus());
+        livePause->setText(liveSet_->paused() ? tr("Resume") : tr("Pause"));
+        livePause->setEnabled(liveSet_->running()); liveStop->setEnabled(liveSet_->running());
+        liveManual->setEnabled(liveSet_->running() && liveSet_->automatic());
+    });
+    connect(livePause,&QPushButton::clicked,this,[this]{liveSet_->pause(!liveSet_->paused());});
+    connect(liveStop,&QPushButton::clicked,liveSet_,&LiveSetSession::stop);
+    connect(liveManual,&QPushButton::clicked,this,[this]{liveSet_->takeControl();});
+
     auto* liveBanner=new QLabel(this);
     liveBanner->setObjectName("livePreparationBanner");
-    liveBanner->setText(tr("LIVE QUEUE • PREP → PHONES"));
+    liveBanner->setText(tr("LIVE QUEUE • PREP → %1").arg(engine_->preparationOutputName().isEmpty() ? tr("MUTED") : engine_->preparationOutputName()));
     liveBanner->setStyleSheet("QLabel { color: #52e2cf; font-weight: bold; padding: 4px; }");
-    liveBanner->setToolTip(tr("Controller musical controls do not affect the queued set. Physical output-volume knobs still affect their wired outputs. Open Live Queue / Record Set to pause or stop the live set."));
+    liveBanner->setToolTip(tr("Controller controls follow the selected deck workspace. Live queue decks feed MASTER; preparation has its own output."));
     statusBar()->addPermanentWidget(liveBanner); liveBanner->hide();
     auto* liveQueueAccess=new QPushButton(tr("Queue…"),this);
     liveQueueAccess->setObjectName("liveQueueAccess");
     liveQueueAccess->setToolTip(tr("Open live controls, including while auditioning in the editor"));
     statusBar()->addPermanentWidget(liveQueueAccess); liveQueueAccess->hide();
-    connect(liveSet_,&LiveSetSession::routingChanged,this,[liveBanner](bool active){liveBanner->setVisible(active);});
+    connect(liveSet_,&LiveSetSession::routingChanged,this,[liveBanner,this](bool active){
+        liveBanner->setText(tr("LIVE QUEUE • PREP → %1").arg(engine_->preparationOutputName().isEmpty() ? tr("MUTED") : engine_->preparationOutputName()));
+        liveBanner->setVisible(active);
+    });
     connect(liveSet_,&LiveSetSession::routingChanged,this,[liveQueueAccess](bool active){liveQueueAccess->setVisible(active);});
-    connect(engine_,&AudioEngine::outputDeviceChanged,this,[liveBanner,this](const QString&,bool phones) {
-        liveBanner->setText(phones ? tr("LIVE QUEUE • PREP → PHONES") : tr("LIVE QUEUE • PREP MUTED"));
+    connect(engine_,&AudioEngine::outputDeviceChanged,this,[liveBanner,this](const QString&,bool) {
+        liveBanner->setText(tr("LIVE QUEUE • PREP → %1").arg(engine_->preparationOutputName().isEmpty() ? tr("MUTED") : engine_->preparationOutputName()));
     });
     const auto openSetRenderer = [this] {
-        if (!setRenderWindow_) {
-            setRenderWindow_ = new SetRenderWindow(library_,store_,stems_,this);
-            setRenderWindow_->enableLiveQueue(liveSet_);
-        }
+        ensureSetPlanner();
         setRenderWindow_->show(); setRenderWindow_->raise(); setRenderWindow_->activateWindow();
     };
     connect(renderSetAction,&QAction::triggered,this,openSetRenderer);
+    connect(planButton,&QPushButton::clicked,this,openSetRenderer);
+    connect(livePlay,&QPushButton::clicked,this,[this,openSetRenderer] {
+        if(!setRenderWindow_) { openSetRenderer(); return; }
+        setRenderWindow_->playSelected();
+    });
     connect(liveQueueAccess,&QPushButton::clicked,this,openSetRenderer);
     connect(libraryWidget_,&LibraryWidget::setRenderRequested,this,openSetRenderer);
     transitionEditor_ = new TransitionEditorWindow(
         engine_, library_, store_, recorder, player, rec_, stems_, this);
+    const auto fileOperationGuard=[this, recorder, player] {
+        if ((recorder && recorder->isRecording()) || (player && player->isActive()))
+            return tr("Finish or abort the current transition before moving files.");
+        if (rec_ && rec_->isRecording()) return tr("Stop the master recording before moving files.");
+        if (stems_ && stems_->hasPendingJobs()) return tr("Wait for stem preparation to finish before moving files.");
+        if (transitionEditor_ && transitionEditor_->isVisible())
+            return tr("Save your work and close the transition editor before moving files.");
+        if (setRenderWindow_ && (setRenderWindow_->isVisible() || setRenderWindow_->exportRunning()))
+            return tr("Finish the export and close Live Queue / Record Set before moving files.");
+        if(liveSet_->protectedRouting()) return tr("Stop and leave the live session before moving files.");
+        return QString();
+    };
+    libraryWidget_->setFileOperationGuard(fileOperationGuard);
+    liveLibrary_->setFileOperationGuard(fileOperationGuard);
     connect(newTransitionAction, &QAction::triggered, transitionEditor_,
             [this] { transitionEditor_->createTransition(); });
     connect(libraryWidget_, &LibraryWidget::newTransitionRequested,
@@ -529,18 +640,15 @@ MainWindow::MainWindow(ControlBus* bus, AudioEngine* engine,
             [this](const QString& msg, int timeoutMs) {
                 statusBar()->showMessage(msg, timeoutMs);
             });
-    connect(midi_, &MidiEngine::browseMoved, libraryWidget_,
-            &LibraryWidget::browseBy);
-    connect(midi_, &MidiEngine::browsePressed, libraryWidget_,
-            &LibraryWidget::confirmBrowseSelection);
-    connect(midi_, &MidiEngine::loadRequested, libraryWidget_,
-            &LibraryWidget::loadSelectedTo);
+    connect(midi_, &MidiEngine::browseMoved,this,[this](int rows){(deckWorkspaces_->currentIndex()==1 ? liveLibrary_ : libraryWidget_)->browseBy(rows);});
+    connect(midi_, &MidiEngine::browsePressed,this,[this]{(deckWorkspaces_->currentIndex()==1 ? liveLibrary_ : libraryWidget_)->confirmBrowseSelection();});
+    connect(midi_, &MidiEngine::loadRequested,this,[this](int deck){(deckWorkspaces_->currentIndex()==1 ? liveLibrary_ : libraryWidget_)->loadSelectedTo(deck);});
     connect(midi_, &MidiEngine::performancePadModeRequested, this,
             [this](int deck, int mode) {
                 if ((deck != 0 && deck != 1) || mode < 0 ||
                     mode >= static_cast<int>(PerformancePadMode::Count))
                     return;
-                deckWidget(deck)->setPerformancePadMode(
+                visibleDeck(deck)->setPerformancePadMode(
                     static_cast<PerformancePadMode>(mode));
             });
     connect(midi_, &MidiEngine::performancePadRequested, this,
@@ -548,7 +656,7 @@ MainWindow::MainWindow(ControlBus* bus, AudioEngine* engine,
                 if ((deck != 0 && deck != 1) || mode < 0 ||
                     mode >= static_cast<int>(PerformancePadMode::Count))
                     return;
-                deckWidget(deck)->triggerPerformancePad(
+                visibleDeck(deck)->triggerPerformancePad(
                     static_cast<PerformancePadMode>(mode), pad, pressed);
             });
     connect(transitionPanel_,
@@ -565,7 +673,7 @@ MainWindow::MainWindow(ControlBus* bus, AudioEngine* engine,
     connect(midi_, &MidiEngine::hotCueClearRequested, this,
             [this](int deck, int pad) {
                 if (deck == 0 || deck == 1)
-                    deckWidget(deck)->requestHotCueClear(pad);
+                    visibleDeck(deck)->requestHotCueClear(pad);
             });
     const auto guardHotCueRemoval = [this](int deck, int pad) {
         if ((deck != 0 && deck != 1) || pad < 0 || pad >= 8)
@@ -629,8 +737,10 @@ MainWindow::MainWindow(ControlBus* bus, AudioEngine* engine,
     connect(deckB_, &DeckWidget::hotCueRemovalRequested, this,
             guardHotCueRemoval);
     auto wirePadLeds = [this](DeckWidget* deck) {
-        connect(deck, &DeckWidget::performancePadStateChanged, midi_,
-                &MidiEngine::setPerformancePadState);
+        connect(deck, &DeckWidget::performancePadStateChanged, this,
+                [this,deck](int index,int mode,unsigned int enabled,unsigned int pressed) {
+                    if(visibleDeck(index)==deck) midi_->setPerformancePadState(index,mode,enabled,pressed);
+                });
         connect(deck, &DeckWidget::performancePadStateChanged,
                 transitionPanel_,
                 &TransitionPanel::observePerformancePadState);
@@ -645,6 +755,34 @@ MainWindow::MainWindow(ControlBus* bus, AudioEngine* engine,
     };
     wirePadLeds(deckA_);
     wirePadLeds(deckB_);
+    for(int i=0;i<2;++i) {
+        connect(liveDecks_[i],&DeckWidget::performancePadStateChanged,this,
+            [this,i](int index,int mode,unsigned int enabled,unsigned int pressed) {
+                if(visibleDeck(index)==liveDecks_[i]) midi_->setPerformancePadState(index,mode,enabled,pressed);
+            });
+        connect(liveDecks_[i],&DeckWidget::hotCueRemovalRequested,this,
+            [this](int deck,int pad) { liveDecks_[deck]->clearHotCue(pad); });
+        connect(liveDecks_[i],&DeckWidget::stemsRequested,this,[this](int deck) {
+            const auto track=liveSet_->liveEngine()->deck(deck).track();
+            if(!stems_ || !track) return;
+            liveDecks_[deck]->setStemsInProgress(tr("Preparing stems…")); stems_->requestStems(track);
+        });
+    }
+    if(stems_) {
+        connect(stems_,&StemSeparator::stemsReady,this,[this](const QString& fp,StemSetPtr stems) {
+            for(int i=0;i<2;++i) {
+                const auto track=liveSet_->liveEngine()->deck(i).track();
+                if(track && track->fingerprint==fp) { liveSet_->liveEngine()->deck(i).attachStems(stems); liveDecks_[i]->setStemsReady(); }
+            }
+        });
+        connect(stems_,&StemSeparator::stemsFailed,this,[this](const QString& fp,const QString& error) {
+            for(int i=0;i<2;++i) {
+                const auto track=liveSet_->liveEngine()->deck(i).track();
+                if(track && track->fingerprint==fp) liveDecks_[i]->setStemsIdle();
+            }
+            statusBar()->showMessage(error,6000);
+        });
+    }
 
     auto persistPerformanceMetadata = [this](int deck) {
         if (deck != 0 && deck != 1) return;
@@ -812,6 +950,22 @@ MainWindow::MainWindow(ControlBus* bus, AudioEngine* engine,
     }
 }
 
+void MainWindow::refreshLiveTransitionMarkers()
+{
+    const auto* file=liveSet_->currentTransition();
+    const std::array<TrackDataPtr,2> tracks{liveSet_->transitionTrack(0),liveSet_->transitionTrack(1)};
+    const auto cues=file ? TransitionPanel::waveformCues(*file,tracks,liveSet_->currentDeck())
+                         : std::array<TransitionPanel::WaveformCues,2>{};
+    for(int deck=0;deck<2;++deck) {
+        const double entry=file && tracks[deck] ? transitionSecAtBeat(*file,*tracks[deck],
+            deck==liveSet_->currentDeck() ? file->anchorFromBeat : file->anchorToBeat) : -1;
+        liveDecks_[deck]->setTransitionEntry(entry);
+        liveDecks_[deck]->setTransitionCues(cues[deck].seconds,cues[deck].labels);
+        liveWave_->setTransitionEntry(deck,entry);
+        liveWave_->setTransitionCues(deck,cues[deck].seconds,cues[deck].labels);
+    }
+}
+
 void MainWindow::refreshSoftTakeoverUi()
 {
     for (PickupFuzzOverlay* overlay : pickupOverlays_)
@@ -877,30 +1031,31 @@ void MainWindow::refreshSoftTakeoverUi()
     pickupTimer_->start();
 }
 
-QWidget* MainWindow::controlTargetWidget(const ControlEvent& event) const
+QWidget* MainWindow::controlTargetWidget(const ControlEvent& event,bool preparation) const
 {
     if (event.deck == 0 || event.deck == 1) {
         if (QWidget* deckControl =
-                (event.deck == 0 ? deckA_ : deckB_)->controlWidget(event.id))
+                (preparation ? (event.deck==0 ? deckA_ : deckB_) : visibleDeck(event.deck))->controlWidget(event.id))
             return deckControl;
     }
-    return mixer_->controlWidget(event.deck, event.id);
+    return (!preparation && deckWorkspaces_->currentIndex()==1 ? liveMixer_ : mixer_)->controlWidget(event.deck, event.id);
 }
 
-double MainWindow::controlDisplayFraction(const ControlEvent& event) const
+double MainWindow::controlDisplayFraction(const ControlEvent& event,bool preparation) const
 {
     if (event.deck == 0 || event.deck == 1)
-        return (event.deck == 0 ? deckA_ : deckB_)
+        return (preparation ? (event.deck==0 ? deckA_ : deckB_) : visibleDeck(event.deck))
             ->controlDisplayFraction(event.id, event.value);
     return std::clamp(event.value, 0.0, 1.0);
 }
 
 double MainWindow::softwareControlValue(const ControlEvent& event) const
 {
+    auto* targetEngine=deckWorkspaces_->currentIndex()==1 ? liveSet_->liveEngine() : engine_;
     if (event.id == ControlId::Crossfader)
-        return engine_->crossfader.load();
+        return targetEngine->crossfader.load();
     if (event.deck < 0 || event.deck >= kNumDecks) return 0.0;
-    const Deck& deck = engine_->deck(event.deck);
+    const Deck& deck = targetEngine->deck(event.deck);
     switch (event.id) {
     case ControlId::Tempo: return deck.tempoRatio.load();
     case ControlId::Fader: return deck.fader.load();
@@ -1065,7 +1220,7 @@ void MainWindow::refreshSetupMismatchUi(
     QList<double> fractions;
     fractions.reserve(controls.size());
     for (const ControlEvent& control : controls)
-        fractions.append(controlDisplayFraction(control));
+        fractions.append(controlDisplayFraction(control,true));
     const auto sameControls = [&] {
         if (controls.size() != setupMismatchControls_.size()) return false;
         if (fractions != setupMismatchFractions_) return false;
@@ -1093,10 +1248,10 @@ void MainWindow::refreshSetupMismatchUi(
     }
 
     for (const ControlEvent& mismatch : controls) {
-        QWidget* target = controlTargetWidget(mismatch);
+        QWidget* target = controlTargetWidget(mismatch,true);
         if (!target) continue;
         auto* overlay = new SetupMismatchOverlay(
-            target, controlDisplayFraction(mismatch),
+            target, controlDisplayFraction(mismatch,true),
             tr("PRIME target: %1")
                 .arg(controlValueText(mismatch.id, mismatch.value)));
         overlay->setPulse(setupMismatchPulse_);
@@ -1111,27 +1266,22 @@ void MainWindow::updateAudioOutputLabel()
     if (!rateLabel_) return;
     const QString outputName = engine_->outputDeviceName();
     const bool phones = engine_->headphoneOutputAvailable();
-    const bool masterOnFlx4 = outputName.contains(
-        QStringLiteral("DDJ-FLX4"), Qt::CaseInsensitive);
+
     rateLabel_->setText(
         outputName.isEmpty()
             ? tr("%1 Hz · NO AUDIO OUTPUT").arg(kSampleRate)
             : tr("%1 Hz · %2%3")
                   .arg(kSampleRate)
                   .arg(outputName,
-                       phones ? tr(" · FLX4 PHONES") : QString()));
+                       phones ? tr(" · PREP: %1").arg(engine_->preparationOutputName()) : QString()));
     rateLabel_->setToolTip(
         outputName.isEmpty()
             ? tr("Waiting for audio output “%1” to reconnect. Choose another output in Settings > Audio Output.")
                   .arg(engine_->outputDevicePreference().isEmpty()
                       ? tr("System Default") : engine_->outputDevicePreference())
         : phones
-            ? (masterOnFlx4
-                   ? tr("FLX4 master and headphone outputs are active")
-                   : tr("Master uses %1; headphone cue uses the FLX4")
-                         .arg(outputName))
-            : tr("Stereo output is active. Bluetooth is supported but may "
-                 "add latency; connect the FLX4 to add headphone cue."));
+            ? tr("Main audio uses %1; preparation/cue uses %2").arg(outputName,engine_->preparationOutputName())
+            : tr("Main audio is active. Choose a separate device in Settings > Preparation Output to audition while Live Queue plays."));
 }
 
 void MainWindow::rebuildAudioOutputMenu()
@@ -1180,14 +1330,14 @@ void MainWindow::rebuildAudioOutputMenu()
 
     audioOutputMenu_->addSeparator();
     QAction* testPhones = audioOutputMenu_->addAction(
-        tr("Test FLX4 headphones (2 seconds)"));
+        tr("Test preparation output (2 seconds)"));
     testPhones->setEnabled(engine_->headphoneOutputAvailable());
     testPhones->setToolTip(
-        tr("Plays a quiet test tone only through FLX4 outputs 3/4"));
+        tr("Plays a quiet test tone through the selected preparation output"));
     connect(testPhones, &QAction::triggered, this, [this] {
         engine_->startHeadphoneTest();
         statusBar()->showMessage(
-            tr("Playing FLX4 headphone test · raise HEADPHONES LEVEL"),
+            tr("Playing preparation-output test"),
             3000);
     });
 }
@@ -1206,7 +1356,7 @@ void MainWindow::selectAudioOutput(const QString& preferredName)
     updateAudioOutputLabel();
     rebuildAudioOutputMenu();
     const QString detail = engine_->headphoneOutputAvailable()
-                               ? tr("master output + FLX4 headphones")
+                               ? tr("main audio + preparation output")
                                : tr("stereo; connect FLX4 for headphone cue");
     statusBar()->showMessage(
         tr("Audio output: %1 (%2)")
@@ -1307,6 +1457,38 @@ void MainWindow::onRecordingChanged(bool active, const QString& path)
             statusBar()->showMessage(tr("Saved recording: %1").arg(path),
                                      6000);
     }
+}
+
+MainWindow::~MainWindow() { delete localControl_; midi_->setControlTarget(bus_,engine_); }
+SetRenderWindow* MainWindow::ensureSetPlanner() {
+    if(!setRenderWindow_) {
+        setRenderWindow_=new SetRenderWindow(library_,store_,stems_,this);
+        setRenderWindow_->enableLiveQueue(liveSet_);
+        connect(setRenderWindow_,&SetRenderWindow::liveViewRequested,this,[this] { selectWorkspace(true); show(); raise(); activateWindow(); });
+    }
+    return setRenderWindow_;
+}
+bool MainWindow::startLocalControl(const QString& path,QString* error) {
+    if(!localControl_) localControl_=new AppControl(this);
+    return localControl_->listen(path,error);
+}
+DeckWidget* MainWindow::visibleDeck(int i) const {
+    return deckWorkspaces_->currentIndex()==1 ? liveDecks_[i] : i==0 ? deckA_ : deckB_;
+}
+void MainWindow::selectWorkspace(bool live) {
+    const QSignalBlocker blocker(deckWorkspace_); deckWorkspace_->setCurrentIndex(live ? 1 : 0);
+    deckWorkspaces_->setCurrentIndex(live ? 1 : 0);
+    midi_->setControlTarget(live ? liveSet_->liveBus() : bus_,live ? liveSet_->liveEngine() : engine_);
+    transitionPanel_->setVisible(!live);
+    libraryWidget_->setVisible(!live); liveLibrary_->setVisible(live);
+    if(live) tutorialRegion_->hide();
+    if(auto* scroll=findChild<QScrollArea*>("lowerWorkspaceScroll")) scroll->verticalScrollBar()->setValue(0);
+    for(int i=0;i<2;++i) {
+        auto* deck=visibleDeck(i); const auto mode=deck->performancePadMode();
+        midi_->setPerformancePadState(i,int(mode),deck->performancePadLedMask(mode),deck->performancePadPressedMask());
+    }
+    libraryToggleBtn_->setText(tr("HIDE LIBRARY ▾"));
+    refreshSoftTakeoverUi(); refreshHardwareStateUi();
 }
 
 void MainWindow::notifyTrackLoaded(int deck)

@@ -6,6 +6,536 @@
 
 ## Current state (update the date/line when you change things)
 
+### 2026-10-09 — UI lag / process-priority investigation
+
+User reports slow waveforms/controls, not audio dropouts. Read-only diagnostics
+captured at `/tmp/gravitino-priority-diagnostics-20261009.json`; a three-second
+`sample` of PID 59692 is `/tmp/gravitino-ui-lag-sample.txt`. During library load,
+the main-thread samples repeatedly enter TrackLibrary::trackReady →
+rebuildTransitionGraph → SongCatalog::rebuildTransitionGraph / fingerprint
+matching (667 of 1972 main-thread samples in the two dominant branches).
+The app was using ~240% CPU in a separate process snapshot. Sample reported
+27.3 GiB physical footprint on this 24 GiB Mac; TrackLibrary retains decoded
+PCM for analyzed tracks. These observations suggest investigating batched/
+off-thread graph updates and bounded decoded-audio residency before relying
+on process nice priority. No priority settings or app code changed in this
+investigation. macOS `renice -5 -p PID` is a temporary process-level option;
+`-n` means a relative increment on this machine, not an absolute target.
+
+### 2026-10-09 — Beat Sync for transition recording
+
+Both deck widgets now expose BEAT SYNC. FLX4 unshifted BEAT SYNC presses on
+either deck dispatch the same appended runtime `BeatSync` control; SHIFT+SYNC
+still cycles the tempo-fader range. Sync matches the OTHER deck's current
+effective BPM, then aligns phase once, without starting/stopping transport.
+It stays inside the selected live/preparation engine. Missing/invalid grids
+or ratios outside engine limits leave the target alone. IPC `deck.control`
+also accepts `beat_sync` with value 1.
+
+New recordings expand the gesture into explicit step Tempo + phase-only
+TempoSync events. A transient recorder hint protects repeated syncs from
+coalescing/thinning into a glide and is removed before serialization. Initial
+state, native/master BPM and timeline tempo retain full double precision.
+Historical tempo_sync playback remains phase-only. The set planner no longer
+mistakes a phase-only sync for a reset to master BPM when estimating exit BPM.
+UI tempo and MIDI pickup/ghost mirrors observe the resolved sync result.
+
+Validation: build, all 51 ctests (50 in the full run, then the corrected
+isolated jog/sync fixture and added set-planner check on targeted rerun),
+isolated audio selftest and `git diff --check` pass. Coverage includes both
+deck directions, UI/MIDI origins, paused/playing transport, release handling,
+unsupported matches, exact recording/serialization/replay, on-screen buttons
+and IPC workspace isolation. No user recipes/grids/cues/loops were edited.
+
+Restarted on the user's explicit request; old PID 94971 exited cleanly through
+IPC, new PID 59692 responds with the new beat_sync command and stopped decks.
+No transition editor or recording was open at shutdown. Native accessibility
+inspection timed out; app readiness and the new build were verified via IPC.
+
+### 2026-10-09 — FLX4 guidance in portrait transition videos
+
+The portrait exporter now keeps a vector FLX4 board visible below the stacked
+waveforms. Shared tutor geometry/mappings place eight-beat countdown badges and
+pulsing highlights over supported controls; NOW persists through continuous
+moves. The action sequence retains recorded pad gestures, folds cue launches,
+and labels unsupported actions APP. Tone play gets a falling-note piano with
+lit keys and note names. Preparation and completed-handoff captions avoid empty
+panels. GUI/CLI lead-in defaults are now eight beats; audio execution is unchanged.
+
+Trial: Umbrella→Where Have You Been, original tone-play draft, rendered at
+1080×1920/30fps for 42.100 seconds. Artifact and verification receipt are under
+`/Users/fish/Music/Gravitino/Recordings/FLX4 video trial 2026-10-09/`, with final
+file `umbrella-where-have-you-been-flx4-v2.mp4`. Encoded opening, physical NOW,
+active piano and handoff frames reviewed. AAC stream is byte-identical to the
+pre-change-layout reference rendered with identical playback options. Decode
+peak 0.84557, no nonfinite/above-full-scale samples; source recipe SHA-256 stayed
+unchanged. This is technical audio verification, not a listening review.
+
+Validation: full build, 51/51 ctests, isolated audio selftest and
+`git diff --check` pass. Main DJ process was not restarted. No publication.
+Opened the final v2 file in QuickTime Player and verified its file URL,
+42-second duration and paused 00:00 position for the user's review.
+
+### 2026-10-09 — Gangnam Style continuation suggestions
+
+IPC inspection confirmed Baby→Gangnam Style carries gvfp1 only while the newer
+Gangnam Style→Low includes both that same gvfp1 and a structural fingerprint.
+The planner compared only each endpoint's preferred identity key, so it failed
+to rank the newer recipe as a continuation. `transitionGraphEndpointsMatch`
+now compares the full identity-alias sets, reusing graph identity rules without
+title-only matching for endpoints carrying distinct recording evidence.
+
+Successful add-by-double-click/drag also clears the previous search, deselects
+the old available item and scrolls to the next-song suggestions. This prevents
+a search for Baby from hiding Gangnam Style→* after adding Baby→Gangnam Style.
+Regression: the actual planner test failed with mixed old/new fingerprints
+before the fix, then passed; graph checks cover symmetric matching and distinct
+same-title arrangements. No user recipes, song grids or audio were edited.
+Validation: full build, 51/51 ctests, isolated audio selftest and
+`git diff --check` pass. The existing process (PID 94971) was left playing;
+no restart preference reply arrived. The built fix takes effect on the next
+restart. A read-only IPC diagnostic capture is at
+`/var/folders/fg/tzdr32qd4nn2m8ft_n5zvpxw0000gn/T/gravitino-suggestions-7l7te_5b/diagnostics.json`.
+
+### 2026-10-09 — Local IPC for app control and playback diagnostics
+
+Added a same-user Unix socket at `~/.gravitino/ipc/control.sock` and the
+standard-library client `tools/gravitinoctl.py`. Start with `ping`, `help`,
+`state`, `queue.get`, or `diagnostics.save`. See `docs/IPC.md` for the full
+protocol and commands. `GRAVITINO_IPC_SOCKET` overrides the path; `--no-ipc`
+disables startup. Framing, byte/client/time limits, private-directory checks,
+active listener protection and stale-socket recovery live in `src/ipc`.
+
+AppControl can save/load/reorder the actual planner, control live playback and
+both deck workspaces, inspect library/grids/recipes read-only, collect diagnostic
+reports, and quit with explicit active-playback/recording flags. It reuses the
+existing planner/live protections and ControlBus. MainWindow owns its lifetime;
+IPC work stays on the GUI thread. No audio callback locks or allocations added.
+No musical recipe/grid/cue/loop mutations are exposed.
+
+The last 1,000 timestamped events retain live decode/trigger/transition/fade and
+takeover decisions plus human controls. Fade decisions include actual song
+identities, queued recipe, positions, entry state and reason; this enables
+investigation of the earlier unexpected fade report, which is still unconfirmed.
+History is in-memory since startup; capture a report before changing state or
+restarting. User explicitly waived saving the current live set for this restart.
+
+Validation: full build, all 51 tests (50 in the full run plus the corrected
+synthetic fade fixture on its targeted rerun), isolated audio selftest and
+`git diff --check` pass. Restarted without saving/restoring the current queue.
+Verified IPC against the native app: ping, both workspaces, empty planner,
+226 saved transitions / 309 library tracks, a diagnostic report written and
+read back, and graceful IPC quit followed by relaunch. The socket directory and
+socket both have owner-only permissions. Future routine control can use IPC.
+
+### 2026-10-09 — Show runtime fade decisions in the planner
+
+The Party Rock → I Love It → Old Town Road pair plans without a fade for all
+original/beat-matched combinations. A read-only replay through LiveSetSession
+using the user's beat-matched audio/recipes also chained normally (I Love It
+handoff at ~19.07s; next entry at 96.57s). The user's reported fallback has not
+been reproduced; asked whether I Love It restarted or faded directly into Old
+Town Road. Do not attribute the report to recipe incompatibility.
+
+Found and fixed a separate display mismatch: live playback could decide to
+restart after a passed entry or queue change, while the planner retained only
+static red lines. LiveSetSession now exposes planned/performed live boundaries;
+SetRenderWindow refreshes the line and explanation on live entry changes and
+retains performed boundaries after the restart is consumed. A synthetic late
+append test verifies the actual red pixels, tooltip, persistence after playback
+and replanning, and cleanup when leaving the session. Live/planner tests pass.
+Full build, 49/49 ctests, isolated audio selftest and `git diff --check` passed.
+Saved the current 18-transition queue to
+`tmp/live-queue-runtime-fade-20261009.set.json`, restarted the final app and
+verified the restored native planner shows 18 transitions / 21 songs / 57:05.
+The exact reported playback fallback remains unconfirmed pending the user's
+restart-versus-direct-fade clarification; the confirmed marker mismatch is fixed.
+
+### 2026-10-09 — Automatic entry after a separated fade join
+
+Fixed a stale `restartBefore` instruction in LiveSetSession: after fading out
+the previous song and loading the next outgoing song, the coordinator remained
+in FadeTail, never armed its transition, and could repeatedly reload that song.
+Deck pause/mixer takeover happened to re-arm the entry, masking the failure.
+Successful restart loads now consume the fade join before selecting Solo; edits
+to later queue entries retain that consumed state for an unchanged current entry.
+
+The regression reproduced the failure before the fix and now passes without
+manual pause, seek or fader input. It covers disconnected songs, passed entries,
+insufficient tempo-ramp space, starting from an incoming song, and replanning
+after a fade; subsequent transitions must each fire once and the set must end.
+Validation: full build, all 49 ctests and isolated audio `--selftest` passed;
+`git diff --check` is clean. The user closed the old app; the fixed app reopened
+successfully and its native main window was verified. The user's 18-transition
+play order was visible before closing, but the backup save dialog was interrupted
+before completion. Asked whether the user saved a copy elsewhere; do not restore
+the older four-transition backup over a newly created plan.
+
+### 2026-10-08 — Live transition crossing and waveform guidance
+
+Selecting X→Y now ranks Y→* first, then *→Y, then unrelated transitions.
+Live deck overview/detail waveforms share the preparation panel's human-action
+and annotation projection, with orange entry markers and an entry beat/countdown
+or transition-progress header. Queue/track changes refresh those markers.
+
+Entry launch now uses an audio-render forward-crossing latch rather than a
+position >= anchor check. Manual mixer/transport takeover retains a compatible
+queued entry, so rewinding before it and playing across it retriggers the
+transition and resumes automatic advancement. Seeking beyond it alone does not
+fire or freeze the song. Explicit track replacement cancels the pending entry
+and decode, preserving the DJ's newly loaded song. Tests cover overshoot,
+high-tempo crossing, rewind/retry, replacement, suggestion group ordering, and
+the live overview/detail marker wiring with preparation state retained.
+
+Validation: full build, 49/49 ctests and isolated audio `--selftest` passed.
+Final replacement-cancellation rerun passed live-set, planner and UI suites.
+The old app closed cleanly and the final binary relaunched. On October 9,
+verified the updated process and responsive native UI after the Music-library
+permission prompt cleared. The user already has a new six-transition play order
+open; preserved it rather than restoring the older four-transition backup at
+`tmp/live-queue-crossing-update-20261008.set.json`.
+
+### 2026-10-08 — Dynamic live set planner and independent decks
+
+LiveSetSession now renders its own controllable two-deck graph instead of a
+prerendered ring. Main deck selector switches live/preparation workspaces,
+including MIDI/pads/pickup, without replacing either pair's state. Musical
+live controls and track loading hand playback to the DJ; the planner can start
+from either song of an entry or directly at its transition. Current live
+song(s) are shown in the main view.
+
+Upcoming entries apply immediately after validation; completed/in-flight
+transitions stay protected during automatic playback. Suggestions for X→Y
+rank Y→*. Internal row dragging uses mouse gestures and an insertion marker.
+Replacement is available from the row context menu. Compact song rows use faint
+red boundaries for sequential fade joins. Missing required stems highlight
+songs and reveal preparation; skipped earlier stems do not prevent later starts.
+Headphones remain optional, with an independently selected preparation output.
+
+Validation: full build succeeded. All 49 ctests passed across the full run and
+targeted reruns: the preview timing test passed alone after a parallel-load
+failure; preparation-overlay targeting was corrected and the layout suite
+passed. Final layout and planner/context-menu checks passed after the last UI
+fixes. Isolated `--selftest` passed (15-second render, peak 0.750, no NaNs;
+recorder, loop and stem checks passed). `git diff --check` is clean.
+The app was restarted with the final binary and the saved Harlem Shake →
+Can't Hold Us play order restored. Native UI verified the compact queue,
+forward suggestions and full preparation controls at the smaller window size.
+No physical FLX4 or multi-hour performance test was run. Source recipes, grids
+and permanent cues are not changed by these features.
+
+### 2026-10-08 — Editor cached stems and tone mix visibility
+
+Transition editing automatically requests decode of already cached required
+stems; missing caches still use explicit Prepare Stems. Tone Play has a volume
+fader backed by the existing saved gain, with undo. The transition timeline
+shows a third lane for enabled tone phrases, with pitched note clips and a
+separate background-hold row; its level follows tone gain.
+
+### 2026-10-03 — Centered, full-frame portrait-video layout
+
+Removed the top branding/duplicate title and bottom explanatory footer. The
+portrait painter now uses equal 32-pixel side margins, larger stacked waveforms,
+larger action prompts and full-height, equal-width deck cards (or a tone roll).
+Platters, EQ dials, faders and stem readouts grow with the available space. All
+export resolutions retain the same centered composition. Audio/scheduling and
+source transitions, grids, cues and loops are untouched. Existing MP4s and the
+published TikTok remain unchanged; the revised trial is a separate export.
+
+Verification: full build, all 49 ctests and isolated `--selftest` pass. New
+raster checks protect centering/coverage at 360/720/1080 widths, duplicate-title
+removal and tone/mixer switching. Mixer/tone frames and the actual export at
+8/46 seconds inspected; QA: `/tmp/gravitino-video-layout.u1VFuG`.
+Updated trial: `Recordings/boombayah-to-mans-not-hot-portrait-centered-20261003.mp4`,
+1080×1920/30 fps, 58.100 s, 25,442,002 bytes. Its AAC stream is byte-identical
+to the original (SHA-256 `4bd493b4988be4831c072d7ddf5368e04ba55b400ef585ebdbfc2326fa264311`).
+Original video and transition hashes verified unchanged. No app restart,
+publication, commit or push performed for this layout patch.
+
+### 2026-10-03 — Portrait transition-video export
+
+New right-click **Export portrait video…** action in the transition library,
+plus standalone `--export-video` settings GUI and `--render-transition-video`
+CLI. Produces a 9:16 H.264/AAC MP4 through FFmpeg with sample-clocked private
+Perform audio, actual scrolling deck waveforms, beat/BPM readouts, action/next
+prompts, EQ/faders/stems/FX and rotating platters. Optional tone-roll view uses
+authored notes. Defaults: 1080×1920 at 30 fps, key lock, 4-beat lead/8-beat tail.
+Export is cancellable, refuses overwrites, verifies source identity/saved grids
+and requires prepared stems. No source recipe, cache, grid, cue or live audio
+mutation. `decodeSetAsset`/`decodeSetStems` expose the existing read-only set
+decoders; no new analyzer or scheduler was introduced.
+
+Verification: full build, all 49 ctests and isolated `--selftest` pass. Synthetic
+tests compare encoded AAC against shared-player PCM, protect source bytes,
+check loop/pre-roll/tail behavior, typed UI defaults, drawing, capabilities,
+missing stems, identity changes, source edits, cancellation and no-overwrite.
+Compact settings dialog plus actual frames at 8/46 seconds inspected.
+QA directory: `/tmp/gravitino-video-qa.QHfmhq`.
+
+Trial: `Recordings/boombayah-to-mans-not-hot-portrait-20261003.mp4`, 58.100 s,
+1080×1920/30 fps H.264 + AAC, 11,988,499 bytes. Audio/video durations agree;
+decoded audio peak -1.3 dBFS. Recipe SHA-256 remains
+`197689d4ece4aadcc8b6e1372d41a9e138f02199f8615e5c2d49d4d07b0c94d9`.
+No user-data edits, app restart, commit or push. Menu appears on next launch;
+the standalone export dialog can run alongside an older live app without
+claiming its audio device.
+
+### 2026-10-03 — Safe neutral ceiling for editor EQ controls
+
+Transition editor LOW/MID/HIGH lanes, performance-strip sliders and inspector
+arrow/wheel steps now top out at 0.5 (neutral). Explicit numeric entry still
+accepts 0–1, including partial boosts. Converting a fader/stem/button to EQ
+defaults to at most neutral instead of carrying a full-scale value into gain.
+Existing boosts remain visible on expanded lanes and survive selection,
+Undo/Redo and horizontal timing drags; live mixer controls are not affected.
+Lane reference lines and inspector help explain neutral versus boost.
+No playback/schema, user transition, grid, hot-cue or saved-loop changes.
+
+Regression coverage exercises all three EQ bands on both roles, top-edge point
+creation/dragging (including lanes with existing boosts), typed 1.0/0.75,
+arrows/wheel, type conversion, fixed/assignable sliders, unaffected non-EQ
+ranges and unchanged source bytes. Full build, all 48 ctests and isolated
+`--selftest` pass. Compact 1100×760 editor rendering checked with synthetic
+data; QA artifacts: `/tmp/gravitino-eq-qa.86XlDn`. No app restart, commit or push.
+
+### 2026-10-02 — Smooth mouse jog and independent editor preview audio
+
+Mouse fine jog no longer changes running PCM position abruptly. Untouched
+PlatterScratch packets accumulate a distance correction; an audio-owned 20 ms
+smoother temporarily bends speed (±25% maximum), retaining 0.2 ms/pixel, reversal,
+Key Lock, playing/paused intent and loop safety. Paused positioning and physical
+touch-gated vinyl scratching remain separate. Stops/seeks/reloads clear stale
+corrections. No schema, transition recipe, permanent cue or grid changes.
+
+`TransitionPreview` moves the entire private engine/player lifetime and rendering
+to a dedicated producer, independent of GUI timers/library pools. Shared player
+semantics and immutable captured playback context remain; render blocks split at
+authored events/end/cursor. Callback only drains the lock-free PCM/timestamp ring
+(64 ms target), reports underruns, and never takes the command mutex. GUI updates
+at 30 Hz, waveform bands are cached in bounded tiles, summaries are cached, and
+programmatic row selection no longer repopulates the inspector twice. Player
+side-tables are thread-local so simultaneous live/private players cannot race.
+Live Perform/Tutorial still use their existing GUI scheduler; a wider live
+sample-accurate scheduler migration is not included in this editor stability fix.
+
+Verification: full build, all 48 ctests (including native accessibility) and
+isolated `--selftest` pass. Synthetic click/distance tests cover Key Lock on/off,
+reversal, seeks, reloads and loops. The new preview test withholds GUI event
+processing for 1.1 seconds while the callback consumes audio: zero underruns and
+sample-identical output to the same player/DSP render, including tempo/loop/FX
+events. Existing editor MASTER-ring tone/ordinary parity and C/Space/stop tests
+pass. Compact editor screenshots checked under `/tmp/gravitino-audio-qa.7n2x4h`.
+App was closed on entry; launched the rebuilt binary and verified its visible
+Gravitino DJ window (PID 79020). No user-data edits, commit or push performed.
+
+### 2026-09-26 — Umbrella → Where Have You Been tone-play draft
+
+User supplied the local Maoni mashup and identified 1:25 as the relevant start.
+Analyzed the original phrase and isolated reference vocal: original Umbrella at
+~90 BPM, B-flat repeats, tempo rise to 128, E-flat/D/C riff, incoming vocal entry.
+Created only `Transitions/umbrella-to-where-have-you-been-tone-play-draft.transition`
+(`bfb9a3b8-56fe-4251-a911-acf23f1e21cf`), 15 editable notes with small note tails,
+tempo/stem automation and teaching labels. Existing 120 transition files were
+hash-checked unchanged; no song grid, permanent cue or source audio edits.
+Prepared missing stems for both original songs into their new fingerprint cache
+directories. Temporary reference stems remain under the QA directory, never
+used as playback assets. The portable recipe references only the user's two
+original songs. The extra produced bass layer in the reference is NOT recreated;
+intermediate pitch-rise notes use nearest piano semitones. This is explicitly an
+editable first draft, not a claim of a bit-identical recreation.
+
+Added `tone_play.source_stem: vocals` and `tone-play-stem-source.v1` capability,
+defaulting to unchanged full-mix sampling. GUI Vocals only checkbox is undoable;
+slice/key/whole-mix previews use the selected source. Missing/incomplete vocal
+stems fail closed and all desktop/export/phone preparation paths require them.
+Old recipes serialize/play unchanged. Full source waveform remains the navigation
+view, documented in the checkbox tooltip. Tests cover PCM equivalence to an
+isolated vocal source, unchanged default audio, validation/capabilities, GUI Undo
+and mobile/desktop parity with the vocal source enabled.
+
+QA: `/tmp/gravitino-umbrella-tone.8GE6HR`. Exact local vocal alignment correlates
+.9866; source is Umbrella 98.49–98.94 s (canonical 141.059523–141.711936), root B-flat3.
+Outgoing anchor ~125.999727; incoming anchor ~93.076545. Shared-engine preview is
+35.669 s, finite, peak .857657; note trigger deviations from authored reference
+positions ≤2.82 ms; measured note pitches are within .12 semitone of targets.
+Preview: `Recordings/umbrella-to-where-have-you-been-tone-play-draft-20260926.mp3`.
+Use KEY LOCK ON for the original lead-in, as noted in the recipe/cue labels;
+key lock remains user playback context, not serialized transition setup.
+Full build, all 47 ctests, isolated selftest, compact editor screenshot, mobile
+core and signed physical-iPhone builds pass. Mac app remains open pending safe-close confirmation; no restart,
+device installation, commit or push performed for this task yet.
+
+### 2026-09-26 — Continue the sung vowel instead of introducing a new held note
+
+User heard a jarring new sound after “minor.” Draft 5's previous hold started a
+full-mix periodic loop three semitones below the original isolated vocal. Added
+opt-in `sustain.continue_vocal_from_beat` / `tone-play-vocal-continuation.v1`:
+copy a prepared vocal-stem intro from an explicit source frame, play forwards
+at native pitch, then join the crossfaded vowel loop without a phase restart.
+The foreground sampler, pitches and gates are unchanged. Missing stems refuse
+preparation; desktop/editor/export/mobile stem requirements all include this
+mode. BACKGROUND HOLD exposes Continue live vowel / From song beat, locks Start
+note to root, and uses normal validation/Undo and isolated hold audition.
+
+Only draft 5 revised in place. Exact prior file is backed up at
+`~/.gravitino/backups/draft5-continuous-nor.kdtVRG/draft-5-before.transition`.
+Continuation starts at transition 11.60 / source 114; the original vocal fades
+down over the same 180 ms as the held voice fades up. Native pitch waits two
+beats, rises one semitone at 13.60–21.60, waits two more, then the unchanged 160
+short notes begin at 23.60. This deliberately replaces the artificial initial
+three-semitone drop with a smaller rise from the actual vocal pitch. Loop joins
+were reselected inside the same source slice for the isolated stem (~.987
+overlap correlation). Gasolina launch 39.437693 and all incoming events,
+anchors, initial states, permanent cues and grids are untouched. All other
+transition-library files were hash-checked unchanged.
+
+Shared-engine render: 59.068 s, finite, peak .7600, validated exact handoff;
+preview `Recordings/not-like-us-to-gasolina-draft-5-continuous-nor-20260926.mp3`.
+QA `/tmp/gravitino-continuous-nor.QoTTMS`. Full build, 47/47 ctests, isolated
+selftest, compact editor screenshot and signed iPhone build pass. Tests cover
+source-frame continuity, first/subsequent wraps, late entry, block invariance,
+missing stems, native-pitch validation, unchanged short notes, capability/round
+trip, GUI/Undo and phone/desktop PCM parity including packaged vocal stems.
+User saved and closed the Mac app for the update; reopened the rebuilt app and
+verified its Gravitino DJ window. No phone install or git push.
+
+### 2026-09-26 — Draft 5 wait / rise / wait revision
+
+User requested two beats at the starting pitch before the rise and two at the
+target before the rapid notes. Added optional `pitch_glide.delay_beats` (default
+0, omitted at zero); positive values require `tone-play-glide-delay.v1` so earlier
+glide players cannot start moving too soon. DSP preserves phase during the wait,
+glide and target hold. Editor exposes Wait before; its guide shows all three
+segments and isolated hold preview includes both the wait and target plateau.
+
+Revises only draft 5 in place, retaining its UUID and backing up the previous
+version at `/Users/fish/.gravitino/backups/draft5-wait-rise-wait.lPVKGo/draft-5-before.transition`.
+Held note begins at 11.92; wait until 13.92, retain the same 7.68-beat rise until
+21.60, then wait until rapid notes begin at 23.60. Notes/incoming events shift
++4 beats together; full Gasolina starts 39.437693. All source/vowel bounds,
+foreground note sounds, outgoing echo/stem controls, grids and cues are unchanged.
+Preview: `Recordings/not-like-us-to-gasolina-draft-5-wait-rise-wait-20260926.mp3`.
+Actual-engine render: 59.068 s, peak .7600, finite audio, validated handoff.
+Full build, all 47 ctests, isolated selftest and compact editor screenshot pass;
+the signed iPhone build also succeeds. Verified all 119 other recipes unchanged.
+No app restart or device install performed.
+
+### 2026-09-26 — Draft 5 held-vowel pitch rise
+
+Added optional typed `sustain.pitch_glide` and `tone-play-glide.v1`: continuous
+semitone-linear pitch change from the hold's starting sampler key to a target
+over a specified beat duration, then constant target pitch. Phase is continuous;
+foreground notes, deck transport/grids and the no-glide audio path are unchanged.
+BACKGROUND HOLD exposes Glide pitch / To note / Over beats and a purple pitch
+guide; isolated Preview hold includes the full glide. Safe validation, unknown
+fields, capability refusal, Undo, tempo/loop/stop behavior, block invariance,
+frequency trajectory, desktop preview/Perform and phone PCM parity are tested.
+
+Created only `draft 5.transition` with a fresh UUID from the existing draft 4.
+The opening is eight beats from original nor to first short note (four longer).
+Hold remains at transition beat 11.92, starts at sampler key 57 and reaches 60
+over 7.68 beats, exactly at the first hit at 19.60. Hold length extends by four;
+all 160 notes and all incoming events shift +4 together (Gasolina Play 35.437693).
+Slice/vowel region, short gates/pitches/velocities, outgoing stem/echo automation,
+anchors, cues, grids and initial setup are unchanged. Existing 119 recipes were
+hash-checked unchanged before publishing the new file. New longer/rising version
+was authorized; that permission does not extend to older drafts or other recipes.
+
+Full build, 47 ctests, isolated selftest and compact editor screenshots pass.
+Shared-engine 56.692 s render is finite, peak .7600; MP3 at
+`Recordings/not-like-us-to-gasolina-draft-5-pitch-rise-20260926.mp3`.
+QA/source snapshot: `/tmp/gravitino-draft5.oqD1nZ`. Signed physical-iPhone build
+also succeeds, but the phone was unavailable, so the new capability is not yet
+installed there. Existing phone builds explicitly refuse this new glide recipe.
+Mac app left running pending the user's safe-restart response. No commit/push.
+
+### 2026-09-25 — Gravitino Pocket development build
+
+Native portrait iOS app and desktop right-click **Send to phone · QR…** action.
+The phone links the existing C++ playback engine, importing unchanged recipe/audio,
+exact saved grids and required prepared stems; no second transition interpreter
+or automatic analysis. Fine diagonal jog remains 0.2 ms/point; the lower panel
+can show read-only tone notes. Private iroh share sessions expire after 20 minutes
+or close with their dialog; imported packages remain offline. Bulk/set playback
+is deferred. Build details, memory/security limits and license/distribution
+follow-ups are in `mobile/README.md`. No user transition/cue/grid writes.
+
+Verification: installed and launched on the user's physical iPhone 12; no
+simulator used. Imported a copied draft 4 (Not Like Us → Gasolina), both original
+MP3s and required prepared stems over iroh using the QR invite's URL. Closed the
+sender and tested offline playback to authored beat 61.0284459: completed,
+160 tone notes decoded, pause held the clock, zero buffer underruns. Checked
+real-phone screenshots of both wheels and the tone view. A final partial audio
+callback is intentionally silent after the authored end, not an underrun.
+All 47 desktop tests and isolated `--selftest` pass; 3 Swift transfer tests pass;
+synthetic mobile/desktop PCM comparison has zero sample error. Mac app reopened
+with the new QR context-menu action. Camera scanning, iOS screen-recorded audio
+and arbitrary WAN conditions remain hands-on checks; this is a development-signed
+build, not an App Store release. No user files modified; no commit/push requested.
+
+- 2026-09-25 (codex): **Unfiled smart library view.** The sidebar now always
+  shows Unfiled with a live count of audio files directly under the scan root,
+  not its descendants or outside-root imports. It includes queued songs, works
+  with search/recommendations/sorting, stays selected through moves/rescans, and
+  does not create an Unfiled directory. Regression tests cover empty state,
+  newly added songs, moves, changed roots and distinction from Undone/real folders.
+  Full build, 46/46 tests (including native accessibility), isolated audio
+  selftest and compact screenshot pass. After the user confirmed a safe app
+  closure, moved all 179 root songs to ~/Music/acacia through the tested folder
+  backend, holding the GUI lock and performing no audio analysis. Verified
+  identical audio/timestamps, all 179 grids/cues/loops/unknown setup fields,
+  catalog song IDs/offsets/bindings, and byte-identical 119 transition recipes.
+  Unfiled now has zero songs; other folders were untouched. All four saved set
+  plans validate after relocation and required no edits. Exact original audio,
+  caches, catalog, recipes and a verified manifest are backed up at
+  ~/.gravitino/backups/acacia-20260925.qrcfky. Read its README before recovery.
+  Use Qt/NFC paths for cache keys: other macOS runtimes can list decomposed
+  Unicode names and appear to miss existing setup. No automatic regridding or
+  recipe modification is justified by organizing folders.
+  Reopened the updated app after verification. Native library UI reports
+  acacia (179) and Unfiled (0).
+
+- 2026-09-25 (codex): **Library folder organization.** Added a New folder button,
+  nested/empty real folders, right-click Rename/Move/Open in Finder, and bulk
+  song selection with Move songs. The scan root is explicit, so a library with
+  all songs in one folder does not lose that folder from the sidebar. Moves
+  preserve effective grids, hot cues, saved loops, catalog identities/offsets
+  and transition bindings without touching recipes or audio tags. Exact setup
+  and catalog recovery snapshots live in cache/library-moves; stale/corrupt
+  setup, collisions, symlinks, cross-volume movement and active analysis fail
+  closed. Playback/editor/recording/stem/live/export guards prevent moving files
+  in use. Queued analysis, pending loads, stopped deck objects and in-memory set
+  asset choices follow new paths. External playlists/saved set plans are not
+  rewritten (the UI warns). Regression coverage uses disposable fixtures only;
+  no real user songs, grids, cues, loops or transitions were reorganized here.
+  Full build, all 46 ctests (including native macOS accessibility), and isolated
+  audio selftest pass. A real PCM file was moved then reopened through the
+  production analyzer with unchanged corrected grid, cues, loops and confirmed
+  endpoint binding. Compact-window screenshot checked at
+  /tmp/gravitino-folder-qa.rtuuov/folders.png. Existing live app left running;
+  no restart performed without the user's confirmation.
+
+- 2026-09-25 (codex): **Library search / transition-status starvation fix.**
+  A sample of the hung live process during “le gayi” search showed the GUI
+  repeatedly running endpoint fingerprint comparisons from Status `data()`:
+  each analysis progress signal invalidated every transition and the shared
+  search also filtered the hidden transition table. Status now reads cached
+  text only; matching is deduplicated and drained in short yielding batches,
+  progress reuses matches, and status notifications are coalesced and scoped.
+  A separate descriptive search role excludes transient status. Profile,
+  binding, import, reset and recipe-reload invalidation preserve fresh matching
+  semantics; playback still revalidates decoded audio independently. Added
+  120-transition/500-asset cache tests and a 120-transition structural-fingerprint
+  UI fixture exercising repeated search, paints, progress storms, binding
+  changes, analysis errors/retry/readiness and rescans. Full build, all 45
+  ctests (including native accessibility) and isolated audio selftest pass.
+  Restarted the app after a normal quit and repeated “le gayi” in the real
+  library during analysis: UI responds and the former status-matching stack
+  no longer monopolizes the main thread. QA: /tmp/gravitino-search-fix-qa.c3WCf8.
+  All 116 saved .transition/.gvt files verified byte-for-byte unchanged.
+  No transition recipes, song grids, permanent cues, cache schema or matching
+  thresholds changed. Do not “fix” UI freezes by clearing user analysis caches.
+
 - 2026-09-25 (codex): **Protected live queue / request preparation, first release.**
   Software checkpoint 8761b9d and recipe backup c78d2c9 pushed before feature work.
   SetRecorder now also starts an isolated streamed set, using the shared set
@@ -1605,7 +2135,7 @@ renderer outrunning the player's wall-clock finish window).
 
 Next parity targets (not started): sampler pads, pitch-fader value
 readouts, 4-deck mode, iTunes import, playlist editing (crates are
-currently folder-derived, read-only). DONE since: loops, beat jump, FX
+folder-derived; create/rename/move now supported). DONE since: loops, beat jump, FX
 section (engine + per-deck UI strip), colored overview waveforms, key
 detection/display, master recording, folder-crate sidebar, history panel.
 

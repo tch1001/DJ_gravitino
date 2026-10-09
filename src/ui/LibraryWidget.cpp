@@ -2,10 +2,16 @@
 #include "FitButton.h"
 #include "Theme.h"
 #include "TransitionGraphWindow.h"
+#include "TransitionStatusCache.h"
+#include "MobileShareDialog.h"
+#include "TransitionVideoDialog.h"
 #include "../library/TrackRecommendation.h"
 
 #include <QAbstractTableModel>
 #include <QCheckBox>
+#include <QDesktopServices>
+#include <QDir>
+#include <QElapsedTimer>
 #include <QFileInfo>
 #include <QHBoxLayout>
 #include <QHeaderView>
@@ -24,6 +30,8 @@
 #include <QTableView>
 #include <QTimer>
 #include <QTreeWidget>
+#include <QTreeWidgetItemIterator>
+#include <QUrl>
 #include <QVBoxLayout>
 
 #include <algorithm>
@@ -53,6 +61,7 @@ public:
     {
         beginFilterChange();
         undoneOnly_ = false;
+        unfiledOnly_ = false;
         cratePrefix_ = dir.isEmpty() ? QString()
                                      : dir + QStringLiteral("/");
         endFilterChange(QSortFilterProxyModel::Direction::Rows);
@@ -62,11 +71,23 @@ public:
     {
         beginFilterChange();
         undoneOnly_ = enabled;
+        unfiledOnly_ = false;
         if (enabled) cratePrefix_.clear();
         endFilterChange(QSortFilterProxyModel::Direction::Rows);
     }
 
     bool undoneOnly() const noexcept { return undoneOnly_; }
+
+    void setUnfiledOnly(bool enabled)
+    {
+        beginFilterChange();
+        unfiledOnly_ = enabled;
+        undoneOnly_ = false;
+        cratePrefix_.clear();
+        endFilterChange(QSortFilterProxyModel::Direction::Rows);
+    }
+
+    bool unfiledOnly() const noexcept { return unfiledOnly_; }
 
     void refreshTransitionCoverage()
     {
@@ -131,6 +152,12 @@ protected:
 
     bool filterAcceptsRow(int row, const QModelIndex& parent) const override
     {
+        // A smart view, not a real folder: include only direct children of the
+        // scan root, even before analysis is ready. Never include descendants
+        // or crowd-request files imported from outside this library.
+        if (unfiledOnly_ && (lib_->rootDirectory().isEmpty() ||
+            QFileInfo(lib_->pathAt(row)).absolutePath() != lib_->rootDirectory()))
+            return false;
         if (undoneOnly_) {
             // Wait until analysis has produced a canonical song identity;
             // otherwise every in-flight row would briefly look unfinished.
@@ -194,6 +221,7 @@ private:
     AudioEngine* engine_;
     QString cratePrefix_; // with trailing '/', or empty
     bool undoneOnly_ = false;
+    bool unfiledOnly_ = false;
     bool recommendationsEnabled_ = true;
     std::array<TrackDataPtr, kNumDecks> recommendationTracks_ {};
     QString recommendationSignature_;
@@ -337,6 +365,7 @@ private:
 
 constexpr int kTransitionFromPlayingRole = Qt::UserRole + 1;
 constexpr int kTransitionFormatRole = Qt::UserRole + 2;
+constexpr int kTransitionSearchRole = Qt::UserRole + 3;
 
 // Read-only graph edge list over every saved transition. Each row is one
 // directed From -> To edge, which makes possible set routes easy to scan and
@@ -350,18 +379,75 @@ public:
                         QObject* parent)
         : QAbstractTableModel(parent), store_(store), engine_(engine), library_(library)
     {
+        matchTimer_.setInterval(16);
+        connect(&matchTimer_, &QTimer::timeout, this, [this] {
+            // A cold library may require many structural comparisons. Yield
+            // between short batches instead of blocking a keystroke/paint.
+            QElapsedTimer budget;
+            budget.start();
+            while (matches_.hasPending() && budget.nsecsElapsed() < 4000000) {
+                matches_.processOne([this](int edge, bool outgoing, int track) {
+                    const auto profile = library_->profileAt(track);
+                    return profile && store_->matchesEndpoint(
+                        store_->all()[edge], outgoing, *profile);
+                });
+            }
+            if (!matches_.hasPending()) matchTimer_.stop();
+            scheduleStatusRefresh();
+        });
+        statusTimer_.setSingleShot(true);
+        statusTimer_.setInterval(100);
+        connect(&statusTimer_, &QTimer::timeout, this,
+                [this] { refreshStatuses(); });
         if (store_) {
             connect(store_, &TransitionStore::aboutToChange, this,
-                    [this] { beginResetModel(); });
+                    [this] {
+                        matchTimer_.stop();
+                        statusTimer_.stop();
+                        beginResetModel();
+                    });
             connect(store_, &TransitionStore::changed, this, [this] {
+                resetMatches();
                 endResetModel();
             });
         }
-        const auto refresh = [this] {
-            if (rowCount() > 0) emit dataChanged(index(0, ColStatus), index(rowCount()-1, ColStatus));
-        };
-        connect(library_, &QAbstractItemModel::dataChanged, this, refresh);
-        connect(library_, &QAbstractItemModel::modelReset, this, refresh);
+        connect(library_, &QAbstractItemModel::dataChanged, this,
+                [this](const QModelIndex& first, const QModelIndex& last) {
+                    for (int row = first.row(); row <= last.row(); ++row) {
+                        if (first.column() < 5) matches_.invalidateTrack(row);
+                        else matches_.progressChanged(row);
+                    }
+                    scheduleMatching();
+                });
+        connect(library_, &QAbstractItemModel::modelReset, this,
+                [this] { resetMatches(); });
+        connect(library_, &QAbstractItemModel::rowsInserted, this,
+                [this](const QModelIndex&, int, int last) {
+                    if (last + 1 == library_->trackCount()) {
+                        matches_.appendTracks(library_->trackCount());
+                        scheduleMatching();
+                    } else {
+                        resetMatches();
+                    }
+                });
+        connect(library_, &QAbstractItemModel::rowsRemoved, this,
+                [this] { resetMatches(); });
+        connect(library_, &TrackLibrary::transitionGraphChanged, this,
+                [this] {
+                    // Graph rebuilding also happens on each trackReady. Only
+                    // changed confirmed bindings require rematching all assets.
+                    for (int edge = 0; edge < rowCount(); ++edge) {
+                        for (int side = 0; side < 2; ++side) {
+                            const auto binding = store_->endpointSongBinding(
+                                store_->all()[edge], side == 0);
+                            if (bindings_[edge][side] == binding) continue;
+                            bindings_[edge][side] = binding;
+                            matches_.invalidateEndpoint(edge, side);
+                        }
+                    }
+                    scheduleMatching();
+                });
+        resetMatches();
     }
 
     int rowCount(const QModelIndex& parent = {}) const override
@@ -380,23 +466,13 @@ public:
             idx.row() >= (int)store_->all().size())
             return {};
         const GvtFile& file = store_->all()[(size_t)idx.row()];
+        if (role == kTransitionSearchRole) {
+            return QStringList{file.from.title, file.from.artist, file.to.title,
+                file.to.artist, file.name, QString::number(file.masterBpm, 'f', 1)}
+                .join(QLatin1Char('\n'));
+        }
         if (idx.column() == ColStatus && (role == Qt::DisplayRole || role == Qt::ToolTipRole || role == Qt::UserRole)) {
-            QStringList sides;
-            int ready = 0;
-            for (bool outgoing : {true, false}) {
-                QString status = QObject::tr("Missing / unmatched");
-                for (int row = 0; row < library_->trackCount(); ++row) {
-                    const auto profile = library_->profileAt(row);
-                    if (!profile || !store_->matchesEndpoint(file, outgoing, *profile)) continue;
-                    if (library_->trackAt(row)) { status = QObject::tr("Ready"); ++ready; break; }
-                    const auto cell = library_->index(row, 5);
-                    status = cell.data().toString();
-                    const auto error = cell.data(TrackLibrary::AnalysisErrorRole).toString();
-                    if (!error.isEmpty()) status = QObject::tr("Error: %1").arg(error);
-                }
-                sides << (outgoing ? QObject::tr("OUT: %1") : QObject::tr("IN: %1")).arg(status);
-            }
-            return ready == 2 ? QObject::tr("Ready (2/2 songs)") : sides.join(QStringLiteral(" · "));
+            return statuses_[idx.row()];
         }
         if (role == kTransitionFromPlayingRole) {
             if (!engine_) return false;
@@ -491,9 +567,82 @@ public:
     }
 
 private:
+    void scheduleStatusRefresh()
+    {
+        if (!statusTimer_.isActive()) statusTimer_.start();
+    }
+
+    void scheduleMatching()
+    {
+        if (matches_.hasPending() && !matchTimer_.isActive()) matchTimer_.start();
+        scheduleStatusRefresh();
+    }
+
+    void resetMatches()
+    {
+        matches_.reset(rowCount(), library_->trackCount());
+        statuses_.assign(rowCount(), tr("Checking songs…"));
+        bindings_.resize(rowCount());
+        for (int edge = 0; edge < rowCount(); ++edge)
+            for (int side = 0; side < 2; ++side)
+                bindings_[edge][side] = store_->endpointSongBinding(
+                    store_->all()[edge], side == 0);
+        scheduleMatching();
+    }
+
+    QString statusText(int edge) const
+    {
+        QStringList sides;
+        int ready = 0;
+        for (int side = 0; side < 2; ++side) {
+            QString status = tr("Missing / unmatched");
+            int best = 0;
+            const auto& candidates = matches_.row(edge).endpoints[side];
+            bool pending = false;
+            for (int row = 0; row < static_cast<int>(candidates.size()); ++row) {
+                if (candidates[row] == detail::TransitionStatusCache::Match::Pending)
+                    pending = true;
+                if (candidates[row] != detail::TransitionStatusCache::Match::Yes) continue;
+                if (library_->trackAt(row)) {
+                    status = tr("Ready");
+                    ++ready;
+                    best = 4;
+                    break;
+                }
+                const auto cell = library_->index(row, 5);
+                const auto error = cell.data(TrackLibrary::AnalysisErrorRole).toString();
+                const int rank = !error.isEmpty() ? 1
+                    : cell.data(TrackLibrary::AnalysisActiveRole).toBool() ? 3 : 2;
+                if (rank <= best) continue;
+                best = rank;
+                status = error.isEmpty() ? cell.data().toString() : tr("Error: %1").arg(error);
+            }
+            if (!best && pending) status = tr("Checking songs…");
+            sides << (side == 0 ? tr("OUT: %1") : tr("IN: %1")).arg(status);
+        }
+        return ready == 2 ? tr("Ready (2/2 songs)") : sides.join(QStringLiteral(" · "));
+    }
+
+    void refreshStatuses()
+    {
+        for (int edge = 0; edge < rowCount(); ++edge) {
+            if (!matches_.takeDirty(edge)) continue;
+            const auto text = statusText(edge);
+            if (text == statuses_[edge]) continue;
+            statuses_[edge] = text;
+            // Explicit roles keep progress updates out of the search filter.
+            emit dataChanged(index(edge, ColStatus), index(edge, ColStatus),
+                             {Qt::DisplayRole, Qt::ToolTipRole, Qt::UserRole});
+        }
+    }
+
     TransitionStore* store_;
     AudioEngine* engine_;
     TrackLibrary* library_;
+    detail::TransitionStatusCache matches_;
+    std::vector<QString> statuses_;
+    std::vector<std::array<QString, 2>> bindings_;
+    QTimer matchTimer_, statusTimer_;
 };
 
 // The user's chosen column/order remains the secondary sort. The live
@@ -576,25 +725,6 @@ private:
 };
 
 // ------------------------------------------------------------ LibraryWidget
-
-// The crate root is derived from the tracks themselves (the deepest common
-// directory of every scanned path) so no TrackLibrary change is needed;
-// crates are that root's immediate subdirectories, tracks counted
-// recursively. Tracks sitting directly in the root only appear under
-// "All Tracks".
-static QString commonRootDir(const QStringList& dirs)
-{
-    if (dirs.isEmpty()) return {};
-    QStringList parts = dirs.first().split(QLatin1Char('/'));
-    for (const QString& d : dirs) {
-        const QStringList p = d.split(QLatin1Char('/'));
-        int n = 0;
-        while (n < parts.size() && n < p.size() && parts[n] == p[n]) ++n;
-        parts = parts.mid(0, n);
-        if (parts.isEmpty()) break;
-    }
-    return parts.join(QLatin1Char('/'));
-}
 
 static const char* kTabStyleActive =
     "QPushButton { background:#35c8e8; color:black; font-weight:bold; "
@@ -696,12 +826,23 @@ LibraryWidget::LibraryWidget(TrackLibrary* library, AudioEngine* engine,
     crateTree_ = new QTreeWidget;
     crateTree_->setObjectName(QStringLiteral("libraryCrateTree"));
     crateTree_->setHeaderHidden(true);
-    crateTree_->setRootIsDecorated(false);
+    crateTree_->setRootIsDecorated(true);
+    crateTree_->setIndentation(12);
+    crateTree_->setContextMenuPolicy(Qt::CustomContextMenu);
     crateTree_->setSelectionMode(QAbstractItemView::SingleSelection);
     crateTree_->setMinimumWidth(90);
     crateTree_->setStyleSheet(
         QStringLiteral("QTreeWidget { border: 1px solid #383d48; }"
                        "QTreeWidget::item { height: 20px; }"));
+    crateSidebar_ = new QWidget;
+    auto* foldersLayout = new QVBoxLayout(crateSidebar_);
+    foldersLayout->setContentsMargins(0, 0, 0, 0);
+    foldersLayout->setSpacing(2);
+    foldersLayout->addWidget(crateTree_, 1);
+    newFolderBtn_ = new FitPushButton(tr("+ New folder…"));
+    newFolderBtn_->setObjectName("libraryNewFolderButton");
+    newFolderBtn_->setToolTip(tr("Create a folder inside the selected folder. Select All Tracks to create one at the library root. Right-click folders to rename or move them."));
+    foldersLayout->addWidget(newFolderBtn_);
 
     // Library table.
     table_ = new QTableView;
@@ -710,7 +851,8 @@ LibraryWidget::LibraryWidget(TrackLibrary* library, AudioEngine* engine,
     table_->setSortingEnabled(true);
     table_->sortByColumn(0, Qt::AscendingOrder);
     table_->setSelectionBehavior(QAbstractItemView::SelectRows);
-    table_->setSelectionMode(QAbstractItemView::SingleSelection);
+    table_->setSelectionMode(QAbstractItemView::ExtendedSelection);
+    table_->setContextMenuPolicy(Qt::CustomContextMenu);
     table_->setEditTriggers(QAbstractItemView::NoEditTriggers);
     table_->verticalHeader()->setVisible(false);
     table_->horizontalHeader()->setStretchLastSection(true);
@@ -736,6 +878,11 @@ LibraryWidget::LibraryWidget(TrackLibrary* library, AudioEngine* engine,
     recommendedFilter_->setChecked(true);
     recommendationRow->addWidget(recommendedFilter_);
     recommendationRow->addStretch(1);
+    moveTracksBtn_ = new FitPushButton(tr("Move songs…"));
+    moveTracksBtn_->setObjectName("libraryMoveSongsButton");
+    moveTracksBtn_->setEnabled(false);
+    moveTracksBtn_->setToolTip(tr("Select songs with Shift or Command, then move them to a folder. Saved grids, cues, loops and transition links follow the songs."));
+    recommendationRow->addWidget(moveTracksBtn_);
     libraryPageLayout->addLayout(recommendationRow);
     stack_->addWidget(libraryPage);
 
@@ -761,7 +908,8 @@ LibraryWidget::LibraryWidget(TrackLibrary* library, AudioEngine* engine,
     transitionProxy_ = new TransitionSortProxy(engine_, this);
     transitionProxy_->setSourceModel(transitionModel_);
     transitionProxy_->setFilterCaseSensitivity(Qt::CaseInsensitive);
-    transitionProxy_->setFilterKeyColumn(-1);
+    transitionProxy_->setFilterKeyColumn(TransitionEdgeModel::ColName);
+    transitionProxy_->setFilterRole(kTransitionSearchRole);
     transitionProxy_->setSortCaseSensitivity(Qt::CaseInsensitive);
     transitionProxy_->setSortRole(Qt::UserRole);
     auto* transitionPage = new QWidget;
@@ -825,7 +973,7 @@ LibraryWidget::LibraryWidget(TrackLibrary* library, AudioEngine* engine,
     transitionPageIndex_ = stack_->addWidget(transitionPage);
 
     splitter_ = new QSplitter(Qt::Horizontal);
-    splitter_->addWidget(crateTree_);
+    splitter_->addWidget(crateSidebar_);
     splitter_->addWidget(stack_);
     splitter_->setCollapsible(0, true);
     splitter_->setCollapsible(1, false);
@@ -889,6 +1037,27 @@ LibraryWidget::LibraryWidget(TrackLibrary* library, AudioEngine* engine,
     showTab(0); // initial tab styles
     connect(crateTree_, &QTreeWidget::itemSelectionChanged, this,
             &LibraryWidget::onCrateSelected);
+    connect(newFolderBtn_, &QPushButton::clicked, this, &LibraryWidget::createLibraryFolder);
+    connect(moveTracksBtn_, &QPushButton::clicked, this, &LibraryWidget::moveSelectedTracks);
+    connect(crateTree_, &QWidget::customContextMenuRequested, this, &LibraryWidget::showFolderContextMenu);
+    connect(table_, &QWidget::customContextMenuRequested, this, &LibraryWidget::showTrackContextMenu);
+    connect(table_->selectionModel(), &QItemSelectionModel::selectionChanged, this, [this] {
+        const auto count = table_->selectionModel()->selectedRows().size();
+        moveTracksBtn_->setEnabled(count > 0);
+        moveTracksBtn_->setText(count ? tr("Move %1 song(s)…").arg(count) : tr("Move songs…"));
+    });
+    connect(library_, &TrackLibrary::foldersChanged, this, &LibraryWidget::rebuildCrates);
+    connect(library_, &TrackLibrary::pathsRelocated, this, [this](const QMap<QString, QString>& paths) {
+        for (auto& pending : pendingLoads_)
+            if (paths.contains(pending.path)) pending.path = paths.value(pending.path);
+        const auto selected = proxy_->cratePath();
+        for (auto it = paths.begin(); it != paths.end(); ++it) {
+            if (selected == it.key() || selected.startsWith(it.key() + '/')) {
+                proxy_->setCratePath(it.value() + selected.mid(it.key().size()));
+                break;
+            }
+        }
+    });
     // Crate list follows the model's rows (rescan or incremental changes).
     connect(library_, &QAbstractItemModel::modelReset, this,
             &LibraryWidget::rebuildCrates);
@@ -952,7 +1121,7 @@ void LibraryWidget::showTab(int index)
     search_->setPlaceholderText(
         transitions ? tr("Search transition edges…")
                     : tr("Search title / artist…"));
-    crateTree_->setVisible(lib);
+    crateSidebar_->setVisible(lib);
     updateLoadButtons();
     renameTransitionBtn_->setVisible(transitions);
     deleteTransitionBtn_->setVisible(transitions);
@@ -967,29 +1136,24 @@ void LibraryWidget::rebuildCrates()
     const QString selected =
         proxy_ ? proxy_->cratePath() : QString();
     const bool selectedUndone = proxy_ && proxy_->undoneOnly();
+    const bool selectedUnfiled = proxy_ && proxy_->unfiledOnly();
 
-    // root = deepest common directory of all track paths; crates = its
-    // immediate subdirectories, tracks counted recursively.
-    QStringList dirs;
+    const QString rootDir = library_->rootDirectory();
     const int rows = library_->trackCount();
-    dirs.reserve(rows);
+    QMap<QString, int> crateCounts;
+    int unfiledCount = 0;
+    for (const auto& folder : library_->folderPaths()) crateCounts.insert(folder, 0);
     for (int i = 0; i < rows; ++i) {
-        const QString p = library_->pathAt(i);
-        if (!p.isEmpty()) dirs << QFileInfo(p).path();
-    }
-    const QString rootDir = commonRootDir(dirs);
-
-    std::map<QString, int> crateCounts; // name -> recursive track count
-    if (!rootDir.isEmpty()) {
-        const int prefixLen = rootDir.length() + 1;
-        for (int i = 0; i < rows; ++i) {
-            const QString p = library_->pathAt(i);
-            if (p.length() <= prefixLen) continue;
-            const QString rel = p.mid(prefixLen);
-            const int slash = rel.indexOf(QLatin1Char('/'));
-            if (slash > 0) crateCounts[rel.left(slash)]++;
+        QString folder = QFileInfo(library_->pathAt(i)).absolutePath();
+        if (!rootDir.isEmpty() && folder == rootDir) ++unfiledCount;
+        while (!rootDir.isEmpty() && folder.startsWith(rootDir + '/')) {
+            if (crateCounts.contains(folder)) ++crateCounts[folder];
+            folder = QFileInfo(folder).absolutePath();
         }
     }
+    QSet<QString> expanded;
+    for (QTreeWidgetItemIterator it(crateTree_); *it; ++it)
+        if ((*it)->isExpanded()) expanded.insert((*it)->data(0, Qt::UserRole).toString());
 
     QSignalBlocker block(crateTree_); // reselect below without re-filtering
     crateTree_->clear();
@@ -997,6 +1161,7 @@ void LibraryWidget::rebuildCrates()
         crateTree_,
         {tr("All Tracks  (%1)").arg(rows)});
     allTracksItem_->setData(0, Qt::UserRole, QString());
+    allTracksItem_->setToolTip(0, rootDir);
     QTreeWidgetItem* toSelect = allTracksItem_;
     int undoneCount = 0;
     for (int i = 0; i < rows; ++i)
@@ -1011,22 +1176,38 @@ void LibraryWidget::rebuildCrates()
         0, tr("Songs with neither an incoming nor outgoing transition"));
     crateTree_->setProperty("undoneCount", undoneCount);
     if (selectedUndone) toSelect = undoneItem;
-    for (const auto& [name, count] : crateCounts) {
-        auto* item = new QTreeWidgetItem(
-            crateTree_,
-            {QStringLiteral("%1  (%2)").arg(name).arg(count)});
-        const QString dir = rootDir + QLatin1Char('/') + name;
+    auto* unfiledItem = new QTreeWidgetItem(
+        crateTree_, {tr("Unfiled  (%1)").arg(unfiledCount)});
+    unfiledItem->setData(0, Qt::UserRole, QString());
+    unfiledItem->setData(0, Qt::UserRole + 2, true);
+    unfiledItem->setToolTip(0, tr("Songs directly in %1, not inside any subfolder. This view updates automatically; it is not a folder on disk.").arg(rootDir));
+    crateTree_->setProperty("unfiledCount", unfiledCount);
+    if (selectedUnfiled) toSelect = unfiledItem;
+    QMap<QString, QTreeWidgetItem*> folders;
+    // Lexicographic path order puts every parent before its descendants.
+    for (auto it = crateCounts.begin(); it != crateCounts.end(); ++it) {
+        const auto dir = it.key();
+        const auto parent = QFileInfo(dir).absolutePath();
+        auto* item = new QTreeWidgetItem({QStringLiteral("%1  (%2)").arg(QFileInfo(dir).fileName()).arg(it.value())});
+        if (folders.contains(parent)) folders.value(parent)->addChild(item);
+        else crateTree_->addTopLevelItem(item);
+        folders.insert(dir, item);
         item->setData(0, Qt::UserRole, dir);
-        item->setToolTip(0, dir);
-        if (!selectedUndone && dir == selected) toSelect = item;
+        item->setToolTip(0, dir + tr("\nRight-click to create, rename or move a folder"));
+        item->setExpanded(expanded.contains(dir));
+        if (!selectedUndone && !selectedUnfiled && dir == selected) toSelect = item;
     }
     crateTree_->setCurrentItem(toSelect);
+    for (auto* parent = toSelect->parent(); parent; parent = parent->parent()) parent->setExpanded(true);
+    newFolderBtn_->setEnabled(!rootDir.isEmpty());
     const bool newUndone =
         toSelect->data(0, Qt::UserRole + 1).toBool();
     const QString newPath = toSelect->data(0, Qt::UserRole).toString();
     if (newUndone)
         proxy_->setUndoneOnly(true);
-    else if (selectedUndone || newPath != selected)
+    else if (toSelect->data(0, Qt::UserRole + 2).toBool())
+        proxy_->setUnfiledOnly(true);
+    else if (selectedUndone || selectedUnfiled || newPath != selected)
         proxy_->setCratePath(newPath); // previous smart/path crate disappeared
 }
 
@@ -1036,11 +1217,164 @@ void LibraryWidget::onCrateSelected()
     if (!items.isEmpty() &&
         items.first()->data(0, Qt::UserRole + 1).toBool()) {
         proxy_->setUndoneOnly(true);
+    } else if (!items.isEmpty() &&
+               items.first()->data(0, Qt::UserRole + 2).toBool()) {
+        proxy_->setUnfiledOnly(true);
     } else {
         proxy_->setCratePath(
             items.isEmpty() ? QString()
                             : items.first()->data(0, Qt::UserRole).toString());
     }
+}
+
+void LibraryWidget::setFileOperationGuard(std::function<QString()> guard)
+{
+    fileOperationGuard_ = std::move(guard);
+}
+
+QString LibraryWidget::selectedFolder() const
+{
+    const auto* item = crateTree_->currentItem();
+    const auto path = item ? item->data(0, Qt::UserRole).toString() : QString();
+    return path.isEmpty() ? library_->rootDirectory() : path;
+}
+
+void LibraryWidget::selectFolder(const QString& path)
+{
+    for (QTreeWidgetItemIterator it(crateTree_); *it; ++it) {
+        if ((*it)->data(0, Qt::UserRole).toString() != path) continue;
+        crateTree_->setCurrentItem(*it);
+        for (auto* parent = (*it)->parent(); parent; parent = parent->parent()) parent->setExpanded(true);
+        crateTree_->scrollToItem(*it);
+        return;
+    }
+}
+
+void LibraryWidget::reportFileOperation(bool success, const QString& error, const QString& message)
+{
+    if (success) emit statusMessage(message, 6000);
+    else QMessageBox::warning(this, tr("Library folders"), error);
+}
+
+bool LibraryWidget::allowFileMove()
+{
+    QString reason;
+    if (engine_->exclusivePreviewActive() || engine_->liveProgramActive())
+        reason = tr("Stop the preview or leave Live Queue mode before moving files.");
+    else if (engine_->deck(0).playing.load() || engine_->deck(1).playing.load() ||
+             engine_->deck(0).previewActive() || engine_->deck(1).previewActive())
+        reason = tr("Pause both decks before moving files. Folder creation is still available while playing.");
+    else if (!transitionEditingEnabled_)
+        reason = tr("Finish or abort the current transition before moving files.");
+    else if (fileOperationGuard_) reason = fileOperationGuard_();
+    if (reason.isEmpty()) return true;
+    QMessageBox::information(this, tr("Files are in use"), reason);
+    return false;
+}
+
+void LibraryWidget::createLibraryFolder()
+{
+    const auto parent = selectedFolder();
+    bool ok = false;
+    const auto name = QInputDialog::getText(this, tr("New folder"),
+        tr("Create inside %1:\nFolder name:").arg(parent), QLineEdit::Normal, {}, &ok);
+    if (!ok) return;
+    QString error;
+    const bool success = library_->createFolder(parent, name, &error);
+    reportFileOperation(success, error, tr("Folder created"));
+    if (success) selectFolder(parent + '/' + name);
+}
+
+QString LibraryWidget::chooseDestination(const QString& title, const QString& excluded)
+{
+    library_->refreshFolders();
+    const auto root = library_->rootDirectory();
+    QStringList paths{root}, labels{tr("Library root (%1)").arg(root)};
+    for (const auto& folder : library_->folderPaths()) {
+        if (folder == excluded || (!excluded.isEmpty() && folder.startsWith(excluded + '/'))) continue;
+        paths << folder;
+        labels << QDir(root).relativeFilePath(folder);
+    }
+    bool ok = false;
+    const auto chosen = QInputDialog::getItem(this, title,
+        tr("Move the actual files to:\nSaved grids, cues, loops and transition links are preserved.\nExternal playlists and saved set plans are not rewritten."),
+        labels, 0, false, &ok);
+    return ok && labels.contains(chosen) ? paths[labels.indexOf(chosen)] : QString();
+}
+
+void LibraryWidget::moveSelectedTracks()
+{
+    QStringList paths;
+    for (const auto& index : table_->selectionModel()->selectedRows())
+        paths << library_->pathAt(sourceRowFor(index));
+    if (paths.isEmpty() || !allowFileMove()) return;
+    // Snapshot paths rather than indexes: model/filter changes while a dialog
+    // is open must not move a different selection.
+    const auto destination = chooseDestination(tr("Move %1 song(s)").arg(paths.size()));
+    if (destination.isEmpty() || !allowFileMove()) return;
+    QString error;
+    const bool success = library_->moveTracks(paths, destination, &error);
+    reportFileOperation(success, error, tr("Songs moved — saved setup and transition links preserved"));
+    if (success) selectFolder(destination == library_->rootDirectory() ? QString() : destination);
+}
+
+void LibraryWidget::showTrackContextMenu(const QPoint& pos)
+{
+    const auto index = table_->indexAt(pos);
+    if (!index.isValid()) return;
+    if (!table_->selectionModel()->isRowSelected(index.row(), {})) table_->selectRow(index.row());
+    const auto path = library_->pathAt(sourceRowFor(index));
+    QMenu menu(this);
+    auto* move = menu.addAction(tr("Move %1 song(s) to folder…").arg(table_->selectionModel()->selectedRows().size()));
+    auto* reveal = menu.addAction(tr("Open containing folder"));
+    auto* chosen = menu.exec(table_->viewport()->mapToGlobal(pos));
+    if (chosen == move) moveSelectedTracks();
+    else if (chosen == reveal) QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(path).absolutePath()));
+}
+
+void LibraryWidget::showFolderContextMenu(const QPoint& pos)
+{
+    auto* item = crateTree_->itemAt(pos);
+    if (item) crateTree_->setCurrentItem(item);
+    const auto folder = selectedFolder();
+    const bool realFolder = item && !item->data(0, Qt::UserRole).toString().isEmpty();
+    QMenu menu(this);
+    auto* create = menu.addAction(tr("New subfolder…"));
+    auto* rename = menu.addAction(tr("Rename folder…"));
+    auto* move = menu.addAction(tr("Move folder…"));
+    rename->setEnabled(realFolder); move->setEnabled(realFolder);
+    menu.addSeparator();
+    auto* reveal = menu.addAction(tr("Open in Finder"));
+    auto* refresh = menu.addAction(tr("Refresh folders"));
+    auto* chosen = menu.exec(crateTree_->viewport()->mapToGlobal(pos));
+    if (!chosen) return;
+    if (chosen == create) { createLibraryFolder(); return; }
+    if (chosen == reveal) { QDesktopServices::openUrl(QUrl::fromLocalFile(folder)); return; }
+    if (chosen == refresh) { library_->refreshFolders(); return; }
+    if (!allowFileMove()) return;
+    QString destination;
+    if (chosen == rename) {
+        bool ok = false;
+        const auto name = QInputDialog::getText(this, tr("Rename folder"),
+            tr("New name (saved setup follows the songs; external playlists are not rewritten):"),
+            QLineEdit::Normal, QFileInfo(folder).fileName(), &ok);
+        if (!ok || name == QFileInfo(folder).fileName()) return;
+        // Keep the name a single path component, including when pasted.
+        if (name.contains('/') || name.contains('\\')) {
+            reportFileOperation(false, tr("A folder name cannot contain slashes."), {}); return;
+        }
+        destination = QFileInfo(folder).absolutePath() + '/' + name;
+    } else if (chosen == move) {
+        const auto parent = chooseDestination(tr("Move folder"), folder);
+        if (parent.isEmpty()) return;
+        destination = parent + '/' + QFileInfo(folder).fileName();
+        if (destination == folder) return;
+    }
+    if (destination.isEmpty() || !allowFileMove()) return;
+    QString error;
+    const bool success = library_->moveFolder(folder, destination, &error);
+    reportFileOperation(success, error, tr("Folder updated — saved setup and transition links preserved"));
+    if (success) selectFolder(destination);
 }
 
 int LibraryWidget::sourceRowFor(const QModelIndex& proxyIndex) const
@@ -1367,6 +1701,8 @@ void LibraryWidget::showTransitionContextMenu(const QPoint& pos)
     QMenu menu(this);
     QAction* edit = menu.addAction(tr("Edit transition…"));
     QAction* rename = menu.addAction(tr("Rename transition…"));
+    QAction* phone = menu.addAction(tr("Send to phone · QR…"));
+    QAction* video = menu.addAction(tr("Export portrait video…"));
     menu.addSeparator();
     QAction* remove = menu.addAction(tr("Delete transition…"));
     for (QAction* action : {edit, rename, remove})
@@ -1379,6 +1715,20 @@ void LibraryWidget::showTransitionContextMenu(const QPoint& pos)
         renameSelectedTransition();
     } else if (chosen == remove) {
         deleteSelectedTransition();
+    } else if (chosen == video) {
+        showTransitionVideoExport(file, this);
+    } else if (chosen == phone) {
+        const int out=trackRowFor(file,true), in=trackRowFor(file,false);
+        const auto a=out>=0?library_->trackAt(out):TrackDataPtr{};
+        const auto b=in>=0?library_->trackAt(in):TrackDataPtr{};
+        if(!a || !b) {
+            if(out>=0) library_->prioritizeAnalysis(out);
+            if(in>=0) library_->prioritizeAnalysis(in);
+            QMessageBox::information(this,tr("Songs must be ready"),
+                tr("Both matching songs must be ready before sharing. Available songs have been moved to the front of the analysis queue. Try again when their Status is Ready."));
+            return;
+        }
+        showMobileShare(file,{a,b},engine_,this);
     }
 }
 

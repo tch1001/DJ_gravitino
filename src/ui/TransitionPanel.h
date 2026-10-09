@@ -41,6 +41,10 @@ public:
     // surface remains owned by this panel but is laid out over that region.
     void setTutorialOverlayAnchor(QWidget* anchor);
     bool tutorialViewOpen() const noexcept { return tutorialViewOpen_; }
+    struct WaveformCues { QList<double> seconds; QStringList labels; };
+    // Shared preparation/live projection of human actions and authored cues.
+    static std::array<WaveformCues, 2> waveformCues(
+        const GvtFile& file, const std::array<TrackDataPtr, 2>& tracks, int fromDeck);
 
 signals:
     void statusMessage(const QString& msg, int timeoutMs);
@@ -153,8 +157,8 @@ private:
     void updateHumanPreview(const GvtFile& file);
     void updateSequenceProgressOverlay();
     void clearSequenceProgress();
-    QString humanActionText(const GvtFile& file,
-                            const HumanTransitionAction& action) const;
+    static QString humanActionText(const GvtFile& file,
+                                   const HumanTransitionAction& action);
     QString humanBeatText(double anchor,
                           const HumanTransitionAction& action) const;
     int summaryRowForEvent(const GvtEvent& event) const;

@@ -85,6 +85,9 @@ struct AudioEngine::Impl {
     AudioCallbackWatchdog primaryWatchdog, cueWatchdog;
     QString outputName;
     QString requestedOutputName;
+    QString requestedPreparationName;
+    QString preparationName;
+    std::atomic<bool> separateCueActive{false}, primaryPhonesEnabled{true};
     std::atomic<AudioPreviewSource*> previewSource {nullptr};
     std::atomic<AudioPreviewSource*> liveProgram {nullptr};
     std::atomic<int> renderReaders {0};
@@ -98,9 +101,11 @@ struct AudioEngine::Impl {
         if (cueDeviceInitialized) ma_device_uninit(&cueDevice);
         if (deviceInitialized) ma_device_uninit(&device);
         cueDeviceInitialized = cueDeviceStarted = false;
+        separateCueActive.store(false);
         deviceInitialized = deviceStarted = false;
         fourChannelOutput = false;
         outputName.clear();
+        preparationName.clear();
         cueReadFrame.store(0);
         cueWriteFrame.store(0);
         primaryInterrupted.store(false);
@@ -148,7 +153,7 @@ struct AudioEngine::Impl {
         impl->renderMix(static_cast<float*>(output),
                         static_cast<int>(frameCount),
                         static_cast<int>(device->playback.channels),
-                        device->playback.channels < kFlx4Channels);
+                        device->playback.channels < kFlx4Channels || impl->separateCueActive.load());
     }
 
     static void cueDataCallback(ma_device* device, void* output,
@@ -289,7 +294,7 @@ struct AudioEngine::Impl {
                         for (int channel = 2; channel < outputChannels;
                              ++channel)
                             output[destination +
-                                   static_cast<std::size_t>(channel)] = program ? phones[source+channel-2] : 0.0f;
+                                   static_cast<std::size_t>(channel)] = program && primaryPhonesEnabled.load() ? phones[source+channel-2] : 0.0f;
                     }
                     rendered += chunkFrames;
                 }
@@ -391,7 +396,7 @@ struct AudioEngine::Impl {
                         chunkPhonePeak, std::fabs(phoneSample));
                     if (outputChannels >= kFlx4Channels)
                         output[destination + 2U +
-                               static_cast<std::size_t>(channel)] = phoneSample;
+                               static_cast<std::size_t>(channel)] = primaryPhonesEnabled.load() ? phoneSample : 0.0f;
                 }
             }
 
@@ -425,8 +430,9 @@ struct AudioEngine::Impl {
 
     bool startFlx4CueDevice()
     {
-        if (fourChannelOutput || !contextInitialized)
-            return fourChannelOutput;
+        if (requestedPreparationName==QStringLiteral("__muted__")) return false;
+        if ((fourChannelOutput && requestedPreparationName.isEmpty()) || !contextInitialized)
+            return fourChannelOutput && requestedPreparationName.isEmpty();
         const bool interrupted = cueInterrupted.exchange(false);
         const bool stalled = cueWatchdog.stalled(cueFrames.load(), recoveryClock.elapsed());
         if (cueOutputActive() && !interrupted && !stalled)
@@ -439,6 +445,7 @@ struct AudioEngine::Impl {
             ma_device_uninit(&cueDevice);
             cueDeviceInitialized = false;
             cueDeviceStarted = false;
+            separateCueActive.store(false);
         }
 
         ma_device_info* playback = nullptr;
@@ -449,8 +456,8 @@ struct AudioEngine::Impl {
         const ma_device_info* flx4 = nullptr;
         for (ma_uint32 i = 0; i < playbackCount; ++i) {
             const QString name = QString::fromUtf8(playback[i].name);
-            if (name.contains(QStringLiteral("DDJ-FLX4"),
-                              Qt::CaseInsensitive)) {
+            if ((requestedPreparationName.isEmpty() && name.contains(QStringLiteral("DDJ-FLX4"), Qt::CaseInsensitive)) ||
+                (!requestedPreparationName.isEmpty() && name==requestedPreparationName && name!=outputName)) {
                 flx4 = &playback[i];
                 break;
             }
@@ -461,7 +468,7 @@ struct AudioEngine::Impl {
         ma_device_config config = ma_device_config_init(ma_device_type_playback);
         config.playback.pDeviceID = &flx4->id;
         config.playback.format = ma_format_f32;
-        config.playback.channels = kFlx4Channels;
+        config.playback.channels = requestedPreparationName.isEmpty() ? kFlx4Channels : kMasterChannels;
         config.sampleRate = kSampleRate;
         config.periodSizeInFrames = kScratchFrames;
         config.periods = 2;
@@ -489,6 +496,8 @@ struct AudioEngine::Impl {
             return false;
         }
         cueDeviceStarted = true;
+        separateCueActive.store(true);
+        preparationName=QString::fromUtf8(flx4->name);
         cueInterrupted.store(false);
         cueWatchdog.reset(cueFrames.load(), recoveryClock.elapsed());
         char clientMap[256] {};
@@ -660,11 +669,10 @@ bool AudioEngine::start(const QString& preferredOutputName, QString* error)
     impl_->deviceStarted = true;
     impl_->primaryInterrupted.store(false);
     impl_->primaryWatchdog.reset(impl_->primaryFrames.load(), impl_->recoveryClock.elapsed());
-    if (!impl_->fourChannelOutput)
-        impl_->startFlx4CueDevice();
+    impl_->startFlx4CueDevice();
     emit outputDeviceChanged(
         impl_->outputName,
-        impl_->fourChannelOutput || impl_->cueDeviceStarted);
+        headphoneOutputAvailable());
     return true;
 }
 
@@ -740,7 +748,7 @@ void AudioEngine::refreshOutputDevices()
         if (decision == AudioOutputRecovery::Reopen && start(preference, &error))
             return; // start() emits the updated route.
         if (!oldName.isEmpty() || hadPhones) emit outputDeviceChanged({}, false);
-    } else if (impl_->deviceStarted && !impl_->fourChannelOutput) {
+    } else if (impl_->deviceStarted) {
         impl_->startFlx4CueDevice();
         if (hadPhones != headphoneOutputAvailable())
             emit outputDeviceChanged(impl_->outputName, headphoneOutputAvailable());
@@ -803,7 +811,8 @@ bool AudioEngine::prepareTonePlay(const TonePlayPattern& pattern, int outgoing,
     }
     impl_->tonePlay.clear();
     impl_->toneDeck.store(outgoing);
-    return impl_->tonePlay.prepare(*deck(outgoing).track(), pattern, start, end, anchor, error);
+    const auto stems = deck(outgoing).preparedStems();
+    return impl_->tonePlay.prepare(*deck(outgoing).track(), pattern, start, end, anchor, error, stems.get());
 }
 void AudioEngine::clearTonePlay() { impl_->tonePlay.clear(); }
 double AudioEngine::tonePlayBeat() const { return impl_->tonePlay.beat(); }
@@ -843,8 +852,8 @@ bool AudioEngine::liveProgramActive() const { return impl_->liveProgram.load()!=
 
 bool AudioEngine::acquireLiveProgram(AudioPreviewSource* source, QString* error)
 {
-    if (!source || !headphoneOutputAvailable() || exclusivePreviewActive()) {
-        if (error) *error=QStringLiteral("Connect the FLX4 headphone output and stop editor preview before starting the live queue.");
+    if (!source || exclusivePreviewActive()) {
+        if (error) *error=QStringLiteral("Stop editor preview before starting the live queue.");
         return false;
     }
     AudioPreviewSource* expected=nullptr;
@@ -883,9 +892,52 @@ bool AudioEngine::exclusivePreviewActive() const
 
 bool AudioEngine::headphoneOutputAvailable() const
 {
-    return impl_->offlineTestHeadphones || (impl_->fourChannelOutput && impl_->deviceStarted &&
+    return impl_->offlineTestHeadphones || (impl_->fourChannelOutput && impl_->requestedPreparationName.isEmpty() && impl_->deviceStarted &&
             Impl::deviceIsActive(impl_->device)) ||
            impl_->cueOutputActive();
+}
+
+bool AudioEngine::switchPreparationOutput(const QString& name, QString* error)
+{
+    if(!name.isEmpty() && name!=QStringLiteral("__muted__") && name==impl_->outputName) {
+        if(error) *error=QStringLiteral("Choose a preparation output different from the main audio output.");
+        return false;
+    }
+    if(impl_->cueDeviceInitialized) ma_device_uninit(&impl_->cueDevice);
+    impl_->cueDeviceInitialized=impl_->cueDeviceStarted=false;
+    impl_->separateCueActive.store(false);
+    impl_->preparationName.clear();
+    // Drain the primary producer before clearing its single-consumer ring.
+    const bool running=impl_->deviceStarted;
+    if(running) ma_device_stop(&impl_->device);
+    impl_->cueReadFrame.store(0); impl_->cueWriteFrame.store(0);
+    impl_->requestedPreparationName=name;
+    impl_->primaryPhonesEnabled.store(name.isEmpty());
+    bool ready=impl_->startFlx4CueDevice();
+    if(running) {
+        if(ma_device_start(&impl_->device)!=MA_SUCCESS) {
+            impl_->deviceStarted=false;
+            impl_->primaryInterrupted.store(true);
+            if(error) *error=QStringLiteral("Main output is reconnecting after the preparation-output change.");
+            emit outputDeviceChanged(impl_->outputName,false);
+            return false;
+        }
+        impl_->primaryInterrupted.store(false);
+        impl_->primaryWatchdog.reset(impl_->primaryFrames.load(),impl_->recoveryClock.elapsed());
+    }
+    emit outputDeviceChanged(impl_->outputName,headphoneOutputAvailable());
+    if(!ready && !name.isEmpty() && name!=QStringLiteral("__muted__")) {
+        if(error) *error=QStringLiteral("Preparation output is unavailable; preparation stays muted until it reconnects: ")+name;
+        return false;
+    }
+    return true;
+}
+QString AudioEngine::preparationOutputPreference() const { return impl_->requestedPreparationName; }
+QString AudioEngine::preparationOutputName() const {
+    if(impl_->requestedPreparationName==QStringLiteral("__muted__")) return {};
+    if(impl_->fourChannelOutput && impl_->requestedPreparationName.isEmpty() && headphoneOutputAvailable())
+        return QStringLiteral("FLX4 headphones");
+    return impl_->cueOutputActive() ? impl_->preparationName : QString();
 }
 
 float AudioEngine::headphoneSignalLevel() const
@@ -1007,6 +1059,7 @@ void AudioEngine::applyEvent(const ControlEvent& event, Origin origin)
     case ControlId::Load:
         // TransitionPlayer resolves and loads the TrackData before dispatch.
         break;
+    case ControlId::BeatSync:
     case ControlId::TempoSync: {
         Deck& other = deck(1 - event.deck);
         const TrackDataPtr targetTrack = target.track();
@@ -1017,8 +1070,15 @@ void AudioEngine::applyEvent(const ControlEvent& event, Origin origin)
             break;
         }
 
-        // One-shot phase alignment only. Tempo remains under the user's
-        // control, so tracks at different effective BPM will drift afterward.
+        if (event.id == ControlId::BeatSync) {
+            const double ratio = other.effectiveBpm() / targetTrack->bpm;
+            // Sync is exact, independent of the selected pitch-fader range.
+            // Reject unsupported ratios instead of claiming a clamped match.
+            if (!std::isfinite(ratio) || ratio < 0.01 || ratio > 4.0) break;
+            target.tempoRatio.store(ratio, std::memory_order_relaxed);
+        }
+        // tempo_sync in existing recipes remains phase-only. New BeatSync
+        // gestures are recorded as explicit tempo + phase events.
         const double targetBeat = target.beatPosition();
         const double otherBeat = other.beatPosition();
         if (std::isfinite(targetBeat) && std::isfinite(otherBeat)) {

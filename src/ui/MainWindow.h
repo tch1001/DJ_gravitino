@@ -8,6 +8,8 @@
 #include "../midi/MidiEngine.h"
 #include "../transitions/TransitionEngine.h"
 
+class QStackedWidget;
+class QComboBox;
 class QLabel;
 class QCheckBox;
 class QActionGroup;
@@ -28,6 +30,7 @@ class LibraryWidget;
 class TransitionPanel;
 class TransitionEditorWindow;
 class SetRenderWindow;
+class AppControl;
 class LiveSetSession;
 class PickupFuzzOverlay;
 class SetupMismatchOverlay;
@@ -47,7 +50,9 @@ public:
                QWidget* parent = nullptr);
     // Dev hook (--autoload): a track was loaded onto `deck` outside the
     // library widget; refresh deck display + transition matches.
+    ~MainWindow() override;
     void notifyTrackLoaded(int deck);
+    bool startLocalControl(const QString& path,QString* error);
 
 public slots:
     // Relays the transition entry point (sec < 0 = none) to the deck
@@ -78,10 +83,15 @@ private slots:
         const QList<gvt::ControlEvent>& controls);
 
 private:
+    friend class AppControl;
+    AppControl* localControl_=nullptr;
+    SetRenderWindow* ensureSetPlanner();
     ControlBus* bus_;
     AudioEngine* engine_;
     TrackLibrary* library_;
     TransitionStore* store_;
+    TransitionRecorder* transitionRecorder_;
+    TransitionPlayer* transitionPlayer_;
     MidiEngine* midi_;
     History* history_ = nullptr; // owned (QObject child); load log + panel
 
@@ -95,6 +105,15 @@ private:
     TransitionEditorWindow* transitionEditor_ = nullptr;
     SetRenderWindow* setRenderWindow_ = nullptr;
     LiveSetSession* liveSet_ = nullptr;
+    QStackedWidget* deckWorkspaces_ = nullptr;
+    QComboBox* deckWorkspace_ = nullptr;
+    DeckWidget* liveDecks_[2]{};
+    LibraryWidget* liveLibrary_ = nullptr;
+    DetailWaveformView* liveWave_ = nullptr;
+    DeckWidget* visibleDeck(int i) const;
+    MixerWidget* liveMixer_ = nullptr;
+    void selectWorkspace(bool live);
+    void refreshLiveTransitionMarkers();
     QSplitter* lowerWorkspaceSplitter_ = nullptr;
     QSplitter* lowerSplitter_ = nullptr;
     QPushButton* libraryToggleBtn_ = nullptr;
@@ -130,8 +149,8 @@ private:
     // dropped (the WAV cache keeps it for the next load).
     StemSeparator* stems_ = nullptr;
     DeckWidget* deckWidget(int i) { return i == 0 ? deckA_ : deckB_; }
-    QWidget* controlTargetWidget(const ControlEvent& event) const;
-    double controlDisplayFraction(const ControlEvent& event) const;
+    QWidget* controlTargetWidget(const ControlEvent& event, bool preparation=false) const;
+    double controlDisplayFraction(const ControlEvent& event, bool preparation=false) const;
     double softwareControlValue(const ControlEvent& event) const;
     QString controlValueText(ControlId control, double value) const;
     void updateAudioOutputLabel();

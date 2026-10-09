@@ -58,6 +58,50 @@ int main()
     const double otherPhase = other.beatPosition() -
                               std::floor(other.beatPosition());
     CHECK(near(targetPhase, otherPhase));
+
+    // Live Beat Sync uses the OTHER deck's effective BPM, in both directions
+    // and regardless of the follower's selected physical tempo-fader range.
+    {
+    ControlBus bus; AudioEngine engine(&bus);
+    engine.deck(0).loadTrack(makeTrack(120));
+    engine.deck(1).loadTrack(makeTrack(100));
+    for (int follower : {0, 1}) for (auto origin : {Origin::Ui, Origin::Midi}) for(bool running : {false,true}) {
+        auto& target = engine.deck(follower);
+        auto& leader = engine.deck(1-follower);
+        target.tempoRatio.store(.87); leader.tempoRatio.store(1.137654321);
+        target.tempoRange.store(.08);
+        target.seekSec(1.13); leader.seekSec(.37);
+        if(running) {target.play();leader.play();}
+        const auto leaderPos = leader.positionSec();
+        const auto leaderRatio = leader.tempoRatio.load();
+        bus.dispatch({follower, ControlId::BeatSync, 1}, origin);
+        CHECK(near(target.effectiveBpm(), leader.effectiveBpm(), 1e-10));
+        CHECK(near(leader.positionSec(), leaderPos));
+        CHECK(near(leader.tempoRatio.load(), leaderRatio));
+        CHECK(target.playing.load()==running && leader.playing.load()==running);
+        CHECK(near(std::remainder(target.beatPosition()-leader.beatPosition(),1.0), 0));
+        target.play(); leader.play();
+        float rendered[48000*2]{};
+        engine.renderOffline(rendered,48000);
+        CHECK(near(std::remainder(target.beatPosition()-leader.beatPosition(),1.0),0,1e-6));
+        target.stop(); leader.stop();
+        target.tempoRatio.store(.9);
+        bus.dispatch({follower,ControlId::BeatSync,0},origin);
+        CHECK(near(target.tempoRatio.load(),.9));
+    }
+    }
+    {
+        ControlBus emptyBus; AudioEngine missing(&emptyBus);
+        missing.deck(0).loadTrack(makeTrack()); missing.deck(0).seekSec(.7);
+        emptyBus.dispatch({0,ControlId::BeatSync,1},Origin::Ui);
+        CHECK(near(missing.deck(0).tempoRatio.load(),1));
+        CHECK(near(missing.deck(0).positionSec(),.7));
+        missing.deck(1).loadTrack(makeTrack(400));
+        missing.deck(1).tempoRatio.store(4);
+        emptyBus.dispatch({0,ControlId::BeatSync,1},Origin::Ui);
+        CHECK(near(missing.deck(0).tempoRatio.load(),1)); // unsupported exact match
+        CHECK(near(missing.deck(0).positionSec(),.7));
+    }
     deck.tempoRatio.store(1.0);
 
     // A live regrid updates both the mutable TrackData used by beat actions

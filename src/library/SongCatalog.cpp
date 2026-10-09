@@ -78,6 +78,7 @@ struct SongCatalog::Impl {
     QString path;
     QJsonObject assets; // absolute path -> local asset record
     QJsonObject bindings; // transition-id:role -> canonical local song id
+    QJsonObject originalRoot; // preserve extension fields on local catalog edits
     std::map<QString, std::vector<CatalogTransitionLink>> graph;
 
     void load()
@@ -88,6 +89,7 @@ struct SongCatalog::Impl {
         if (!document.isObject()) return;
         const QJsonObject root = document.object();
         if (root.value(QStringLiteral("version")).toInt() != 1) return;
+        originalRoot = root;
         assets = root.value(QStringLiteral("assets")).toObject();
         bindings = root.value(QStringLiteral("bindings")).toObject();
     }
@@ -99,7 +101,7 @@ struct SongCatalog::Impl {
             if (error) *error = QStringLiteral("could not create catalog directory");
             return false;
         }
-        QJsonObject root;
+        QJsonObject root = originalRoot;
         root.insert(QStringLiteral("version"), 1);
         root.insert(QStringLiteral("assets"), assets);
         root.insert(QStringLiteral("bindings"), bindings);
@@ -126,6 +128,58 @@ SongCatalog::SongCatalog(const QString& path)
 }
 
 QString SongCatalog::path() const { return impl_->path; }
+
+bool SongCatalog::validateRelocation(const QMap<QString, QString>& paths, QString* error) const
+{
+    const auto fail = [error](const QString& message) {
+        if (error) *error = message;
+        return false;
+    };
+    QFile file(impl_->path);
+    if (file.exists()) {
+        if (!file.open(QIODevice::ReadOnly)) return fail("Cannot read the song catalog.");
+        const auto document = QJsonDocument::fromJson(file.readAll());
+        const auto root = document.object();
+        if (!document.isObject() || root.value("version").toInt() != 1 ||
+            !root.value("assets").isObject() || !root.value("bindings").isObject() ||
+            root.value("assets").toObject() != impl_->assets ||
+            root.value("bindings").toObject() != impl_->bindings)
+            return fail("The song catalog changed outside Gravitino or is unreadable. Restart before moving songs.");
+    } else if (!impl_->assets.isEmpty() || !impl_->bindings.isEmpty()) {
+        return fail("The song catalog is missing. Restore it before moving songs.");
+    }
+    for (auto it = paths.begin(); it != paths.end(); ++it) {
+        if (!impl_->assets.contains(it.value())) continue;
+        auto source = impl_->assets.value(it.key()).toObject();
+        auto target = impl_->assets.value(it.value()).toObject();
+        source.remove("path"); target.remove("path");
+        const auto hash = source.value("assetSha256").toString();
+        if (source.isEmpty() || (source != target &&
+            (hash.isEmpty() || hash != target.value("assetSha256").toString() ||
+             source.value("songId") != target.value("songId"))))
+            return fail(QStringLiteral("Another song has saved catalog data at %1. Choose a different folder.").arg(it.value()));
+    }
+    return true;
+}
+
+bool SongCatalog::relocateAssets(const QMap<QString, QString>& paths, QString* error)
+{
+    if (!validateRelocation(paths, error)) return false;
+    const auto before = impl_->assets;
+    // Read root extensions freshly too: only the assets map is being changed.
+    QFile file(impl_->path);
+    if (file.open(QIODevice::ReadOnly))
+        impl_->originalRoot = QJsonDocument::fromJson(file.readAll()).object();
+    for (auto it = paths.begin(); it != paths.end(); ++it) {
+        if (!impl_->assets.contains(it.key())) continue;
+        auto asset = impl_->assets.take(it.key()).toObject();
+        asset.insert("path", it.value());
+        impl_->assets.insert(it.value(), asset);
+    }
+    if (impl_->save(error)) return true;
+    impl_->assets = before;
+    return false;
+}
 
 std::shared_ptr<TrackData> SongCatalog::assetProfile(const QString& path) const
 {

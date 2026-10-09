@@ -22,6 +22,7 @@ std::optional<Flx4TutorialMapping> flx4TutorialMapping(
     case ControlId::Stop:         return simple(Flx4SurfaceControl::PlayPause);
     case ControlId::Cue:          return simple(Flx4SurfaceControl::Cue);
     case ControlId::Load:         return simple(Flx4SurfaceControl::Load);
+    case ControlId::BeatSync:
     case ControlId::TempoSync:    return simple(Flx4SurfaceControl::Sync);
     case ControlId::LoopIn:       return simple(Flx4SurfaceControl::LoopIn);
     case ControlId::LoopOut:      return simple(Flx4SurfaceControl::LoopOut);

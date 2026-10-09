@@ -58,6 +58,7 @@ enum class ControlId : uint8_t {
     TransitionCue5, TransitionCue6, TransitionCue7, TransitionCue8,
     CrossfaderEnabled, // local mixer preference, 0 = bypass; never serialized
     TonePlayEnable, // internal prepared sampler gate, never a timeline control
+    BeatSync, // one-shot host gesture: match other deck BPM, then align phase
     Count
 };
 

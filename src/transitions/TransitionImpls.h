@@ -71,6 +71,7 @@ struct TransitionRecorder::Impl {
         const bool causedSeek = cause && cause->deck == fromDeck &&
             (cause->id == ControlId::Cue ||
              cause->id == ControlId::TempoSync ||
+             cause->id == ControlId::BeatSync ||
              (cause->id >= ControlId::HotCue1 &&
               cause->id <= ControlId::HotCue8) ||
              (cause->id >= ControlId::SavedLoop1 &&

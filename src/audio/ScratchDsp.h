@@ -10,6 +10,25 @@
 
 namespace gvt {
 
+// Untouched/mouse jogging corrects phase by bending speed, never seeking PCM.
+// The remaining distance is conserved; reversals cancel pending movement.
+class FineJogMotion {
+public:
+    void reset() noexcept { remaining_ = 0.0; }
+    void add(double frames) noexcept { remaining_ += frames; }
+    double advance(double baseSpeed) noexcept
+    {
+        // 20 ms time constant; bounded to ±25% and never reverses playback.
+        const double correction = std::clamp(remaining_ / 960.0,
+            std::max(-0.25, 0.01 - baseSpeed), std::min(0.25, 4.0 - baseSpeed));
+        remaining_ -= correction;
+        if (std::abs(remaining_) < 1e-9) remaining_ = 0;
+        return correction;
+    }
+private:
+    double remaining_ = 0.0;
+};
+
 class ScratchMotion {
 public:
     void reset(double position) noexcept { intermediate_ = position; }

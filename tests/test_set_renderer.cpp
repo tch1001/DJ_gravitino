@@ -49,6 +49,16 @@ int main(int argc,char** argv)
     errors.clear(); CHECK(transitionsForSetSongs({"Fixture C","Fixture A"},request.transitions,&errors).empty());
     CHECK(errors.join(' ').contains("no .transition"));
     const auto plan=planTransitionSet(request); CHECK(plan.valid());
+    // Explicit tempo followed by phase-only sync must keep the actual exit
+    // BPM when estimating the incoming solo segment, not reset to master BPM.
+    auto synced=request; synced.transitions.resize(1);
+    synced.transitions[0].events.insert(synced.transitions[0].events.begin(),
+        {0,Role::ToDeck,ControlId::Tempo,1.1,Curve::Step});
+    const auto tempoOnlyPlan=planTransitionSet(synced); CHECK(tempoOnlyPlan.valid());
+    synced.transitions[0].events.insert(synced.transitions[0].events.begin()+1,
+        {0,Role::ToDeck,ControlId::TempoSync,1,Curve::Step});
+    const auto phasePlan=planTransitionSet(synced); CHECK(phasePlan.valid());
+    CHECK(std::abs(phasePlan.estimatedSeconds-tempoOnlyPlan.estimatedSeconds)<1e-9);
     if(!plan.valid()) std::fprintf(stderr,"%s\n",qPrintable(plan.errors.join('\n')));
     const auto output=dir.filePath("mix.wav");
     const auto result=renderTransitionSet(request,output); CHECK(result.completed);
@@ -117,8 +127,22 @@ int main(int argc,char** argv)
     CHECK(cancelled.cancelled); CHECK(!QFileInfo::exists(cancelled.outputPath));
 
     auto bad=request; bad.transitions[1].anchorFromBeat=1;
-    CHECK(!planTransitionSet(bad).valid());
-    bad=request; bad.transitions[1].from=bad.transitions[0].from; CHECK(!planTransitionSet(bad).valid());
+    CHECK(planTransitionSet(bad).valid()); CHECK(planTransitionSet(bad).restartBefore[1]);
+    CHECK(renderTransitionSet(bad,dir.filePath("passed-entry.wav")).completed);
+    bad=request; bad.transitions[1]=setFixtureTransition(bad.assets[0],bad.assets[2]);
+    const auto unchained=planTransitionSet(bad);
+    CHECK(unchained.valid()); CHECK(unchained.tracks.size()==4); CHECK(unchained.restartBefore[1]);
+    const auto fades=renderTransitionSet(bad,dir.filePath("unchained.wav")); CHECK(fades.completed);
+    const auto fadePcm=audio(fades.outputPath);
+    const auto fadeRamps=fades.manifest.value("tempo_ramps").toArray();
+    const auto tail=fadeRamps[1].toObject();
+    const qint64 boundary=qint64(tail.value("end_frame").toDouble());
+    CHECK(boundary>0);
+    CHECK(audioRms(fadePcm,boundary-2400,boundary)<.003);
+    CHECK(audioRms(fadePcm,boundary,boundary+2400)<.003);
+    CHECK(audioRms(fadePcm,boundary-144000,boundary-120000)>.03);
+    CHECK(audioRms(fadePcm,boundary+120000,boundary+144000)>.03);
+    CHECK(fades.manifest.value("transitions").toArray()[1].toObject().value("transition_yaml")==transitionSerialize(bad.transitions[1]));
     bad=request; bad.assets[0]=setAssetProfile(*bad.assets[0]); bad.assets[0]->filePath=dir.filePath("missing.wav");
     CHECK(!planTransitionSet(bad).valid());
     bad=request; bad.transitions[0].requirements={"unsupported.test.v1"}; CHECK(!planTransitionSet(bad).valid());
@@ -182,11 +206,10 @@ int main(int argc,char** argv)
         CHECK(transitionSerialize(eqRequest.transitions[0])==originalFirst);
         CHECK(transitionSerialize(eqRequest.transitions[1])==originalSecond);
         CHECK(std::fabs(eqResult.manifest.value("duration_seconds").toDouble()-planTransitionSet(eqRequest).estimatedSeconds)<.01);
-        // No room for smoothing must fail, not silently snap an audible knob.
+        // With no room for smoothing, restart via separated fades.
         eqRequest.transitions[1].anchorFromBeat=eqResult.manifest.value("tempo_ramps").toArray()[1].toObject().value("from_track_beat").toDouble();
         const auto noGap=renderTransitionSet(eqRequest,dir.filePath(QString("eq-no-gap-%1.wav").arg(band)));
-        CHECK(!noGap.completed); CHECK(noGap.error.contains("smooth EQ ramp"));
-        CHECK(!QFileInfo::exists(noGap.outputPath));
+        CHECK(noGap.completed); CHECK(planTransitionSet(eqRequest).restartBefore[1]);
     }
 
     // Local set documents resolve both generations and retain auto asset choice.

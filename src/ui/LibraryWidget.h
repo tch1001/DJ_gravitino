@@ -1,6 +1,7 @@
 #pragma once
 #include <QWidget>
 #include <optional>
+#include <functional>
 #include "../audio/AudioEngine.h"
 #include "../library/History.h"
 #include "../library/TrackLibrary.h"
@@ -24,8 +25,8 @@ class TransitionEdgeModel; // all saved transitions as from -> to rows
 class TransitionSortProxy; // pins currently-playing FROM tracks above the rest
 class TransitionGraphWindow;
 
-// Serato-style library chrome: a collapsible left crate sidebar (one crate
-// per subdirectory of the scanned folder), a right-aligned [Library]
+// Serato-style library chrome: a collapsible, editable nested-folder sidebar
+// rooted at the scanned directory, a right-aligned [Library]
 // [History] [Transitions] segmented tab control, and sortable track/history/
 // transition-edge tables underneath. Load-to-deck buttons never replace a
 // playing deck.
@@ -35,6 +36,8 @@ public:
     LibraryWidget(TrackLibrary* library, AudioEngine* engine,
                   TransitionStore* transitions, History* history = nullptr,
                   QWidget* parent = nullptr);
+    // Called again after modal dialogs, immediately before a filesystem move.
+    void setFileOperationGuard(std::function<QString()> guard);
 
 signals:
     void trackLoaded(int deck);          // a track was loaded onto deck 0/1
@@ -62,6 +65,10 @@ private slots:
     void renameSelectedTransition();
     void deleteSelectedTransition();
     void showTransitionGraph();
+    void createLibraryFolder();
+    void showFolderContextMenu(const QPoint& pos);
+    void showTrackContextMenu(const QPoint& pos);
+    void moveSelectedTracks();
 
 private:
     int sourceRowFor(const QModelIndex& proxyIndex) const;
@@ -71,6 +78,11 @@ private:
     void cancelUnsafePendingLoads();
     void finishPendingTransition();
     int selectedTransitionSourceRow() const;
+    QString selectedFolder() const;
+    void selectFolder(const QString& path);
+    QString chooseDestination(const QString& title, const QString& excluded = {});
+    bool allowFileMove();
+    void reportFileOperation(bool success, const QString& error, const QString& message);
 
     TrackLibrary* library_;
     AudioEngine* engine_;
@@ -83,6 +95,10 @@ private:
 
     QSplitter* splitter_ = nullptr;
     QTreeWidget* crateTree_ = nullptr;
+    QWidget* crateSidebar_ = nullptr;
+    QPushButton* newFolderBtn_ = nullptr;
+    QPushButton* moveTracksBtn_ = nullptr;
+    std::function<QString()> fileOperationGuard_;
     QTreeWidgetItem* allTracksItem_ = nullptr;
     QStackedWidget* stack_ = nullptr;
     QTableView* table_ = nullptr;        // library page

@@ -180,6 +180,8 @@ void loops_stops_and_jumps_do_not_retrigger_the_pattern_and_tempo_changes_retime
     p.notes = {{0, 4, 60, 1}, {1, 1, 67, .8}};
     TonePlaySustain h;
     h.loopStartBeat = 0; h.loopEndBeat = .5; h.duration = 4;
+    h.pitchGlide = TonePlayPitchGlide{67, 3};
+    h.pitchGlide->delay = .5;
     p.sustain = h;
     const auto t = source();
     QString error;
@@ -206,6 +208,8 @@ void perform_and_preview_share_sampler_audio_in_both_deck_orders(int outgoing) {
     auto f = recipe();
     TonePlaySustain h;
     h.loopStartBeat = 0; h.loopEndBeat = .5; h.duration = 1.5;
+    h.pitchGlide = TonePlayPitchGlide{64, 1.25};
+    h.pitchGlide->delay = .125;
     f.tonePlay->sustain = h;
     f.tonePlay->effects = TonePlayEffects{};
     f.tonePlay->effects->tailBeats = .5;
@@ -362,6 +366,124 @@ void sustained_voice_runs_under_independent_hits_and_is_block_invariant() {
     p.sustain->loopEndBeat = p.sustain->loopStartBeat + .001;
     CHECK(!both.prepare(*t, p, 0, .5, 0, &error));
 }
+void hold_glides_are_capability_gated_bounded_and_preserve_unknown_fields() {
+    auto f = recipe(); f.endBeat = 6;
+    f.tonePlay->sustain = holdFor(*f.tonePlay);
+    auto &h = *f.tonePlay->sustain;
+    h.pitch = 57; h.pitchGlide = TonePlayPitchGlide{60, 3.123456789};
+    h.pitchGlide->extraYaml["future.expression"] = "retained";
+    QString error; GvtFile loaded;
+    const auto yaml = transitionSerialize(f);
+    CHECK(transitionParse(yaml, loaded, &error));
+    CHECK(loaded.requirements.contains("tone-play-glide.v1"));
+    CHECK(loaded.unsupportedRequirements.isEmpty());
+    CHECK(transitionSerialize(loaded) == yaml);
+    auto missing = yaml; missing.replace("tone-play-glide.v1", "future.v9");
+    CHECK(!transitionParse(missing, loaded, &error));
+    CHECK(error.contains("tone-play-glide.v1"));
+    CHECK(tonePlaySustainPitch(h, -1) == 57);
+    CHECK(tonePlaySustainPitch(h, h.pitchGlide->duration / 2) == 58.5);
+    CHECK(tonePlaySustainPitch(h, 4) == 60);
+    for (int field = 0; field < 5; ++field) {
+        auto p = *f.tonePlay;
+        auto &g = *p.sustain->pitchGlide;
+        if (field == 0) g.duration = NAN;
+        if (field == 1) g.duration = 0;
+        if (field == 2) g.duration = p.sustain->duration + .01;
+        if (field == 3) g.toPitch = 96;
+        if (field == 4) g.toPitch = 23;
+        CHECK(!validateTonePlay(p, &error));
+    }
+    auto json = serializeTonePlay(*f.tonePlay);
+    auto hold = json["sustain"].toObject();
+    auto glide = hold["pitch_glide"].toObject();
+    glide["to_pitch"] = 60.5; hold["pitch_glide"] = glide; json["sustain"] = hold;
+    std::optional<TonePlayPattern> parsed;
+    CHECK(!parseTonePlay(json, parsed, &error));
+    hold["pitch_glide"] = false; json["sustain"] = hold;
+    CHECK(!parseTonePlay(json, parsed, &error));
+    f.tonePlay->sustain->pitchGlide.reset();
+    CHECK(!transitionSerialize(f).contains("pitch_glide"));
+    CHECK(!transitionSerialize(f).contains("tone-play-glide.v1"));
+}
+void held_pitch_glides_continuously_and_lands_without_retriggering_notes() {
+    const auto t = source(); auto p = *recipe().tonePlay;
+    p.notes.clear(); p.sustain = holdFor(p);
+    auto &h = *p.sustain; h.beat = 0; h.duration = 4;
+    h.pitch = 48; h.pitchGlide = TonePlayPitchGlide{60, 2};
+    TonePlayProcessor a, b; QString error;
+    CHECK(a.prepare(*t, p, 0, .5, 0, &error)); a.enable(true);
+    CHECK(b.prepare(*t, p, 0, .5, 0, &error)); b.enable(true);
+    const auto audio = render(a, 96000, 257);
+    CHECK(audio == render(b, 96000, 1));
+    const auto frequency = [&](double seconds) {
+        const int first = int(seconds*kSampleRate), last = first+4800;
+        int crossings = 0;
+        for(int i=first+1;i<last;++i) if(audio[i*2]>=0 && audio[(i-1)*2]<0) ++crossings;
+        return crossings * 10.0;
+    };
+    CHECK(frequency(.1) > 220 && frequency(.1) < 270);
+    CHECK(frequency(.5) > 300 && frequency(.5) < 350);
+    CHECK(std::abs(frequency(1.2)-440) < 20);
+    double jump = 0;
+    for(size_t i=2;i<audio.size();i+=2) {
+        CHECK(std::isfinite(audio[i]));
+        jump = std::max(jump, std::abs(double(audio[i]-audio[i-2])));
+    }
+    CHECK(jump < .01);
+    // A constant-pitch glide is sample-identical to the old held voice.
+    h.pitchGlide->toPitch = h.pitch;
+    CHECK(a.prepare(*t, p, 0, .5, 0, &error)); a.enable(true);
+    h.pitchGlide.reset();
+    CHECK(b.prepare(*t, p, 0, .5, 0, &error)); b.enable(true);
+    CHECK(render(a, 96000, 128) == render(b, 96000, 128));
+}
+void delayed_glide_holds_both_pitches_and_preserves_continuous_audio() {
+    auto f = recipe(); f.endBeat = 6;
+    auto &p = *f.tonePlay; p.notes.clear(); p.sustain = holdFor(p);
+    auto &h = *p.sustain; h.beat = 0; h.duration = 4; h.pitch = 48;
+    h.pitchGlide = TonePlayPitchGlide{60, 2}; h.pitchGlide->delay = .5;
+    CHECK(tonePlaySustainPitch(h, .25) == 48);
+    CHECK(tonePlaySustainPitch(h, .5) == 48);
+    CHECK(tonePlaySustainPitch(h, 1.5) == 54);
+    CHECK(tonePlaySustainPitch(h, 2.5) == 60);
+    CHECK(tonePlaySustainPitch(h, 3.5) == 60);
+    QString error; GvtFile loaded;
+    const auto yaml = transitionSerialize(f);
+    CHECK(transitionParse(yaml, loaded, &error));
+    CHECK(loaded.requirements.contains("tone-play-glide-delay.v1"));
+    CHECK(transitionSerialize(loaded) == yaml);
+    auto missing = yaml; missing.replace("tone-play-glide-delay.v1", "future.v9");
+    CHECK(!transitionParse(missing, loaded, &error));
+    CHECK(error.contains("tone-play-glide-delay.v1"));
+    for (double delay : {-1.0, 2.01, double(INFINITY), double(NAN)}) {
+        auto bad = p; bad.sustain->pitchGlide->delay = delay;
+        CHECK(!validateTonePlay(bad, &error));
+    }
+    auto json = serializeTonePlay(p); auto hold = json["sustain"].toObject();
+    auto glide = hold["pitch_glide"].toObject(); glide["delay_beats"] = "2";
+    hold["pitch_glide"] = glide; json["sustain"] = hold;
+    std::optional<TonePlayPattern> parsed;
+    CHECK(!parseTonePlay(json, parsed, &error));
+    const auto t = source(); TonePlayProcessor a,b,constant;
+    CHECK(a.prepare(*t,p,0,.5,0,&error)); a.enable(true);
+    CHECK(b.prepare(*t,p,0,.5,0,&error)); b.enable(true);
+    auto flat = p; flat.sustain->pitchGlide.reset();
+    CHECK(constant.prepare(*t,flat,0,.5,0,&error)); constant.enable(true);
+    const auto audio = render(a,96000,257);
+    CHECK(audio == render(b,96000,1));
+    const auto lead = render(constant,12000,256); // .5 beat at 120 BPM
+    CHECK(std::equal(lead.begin(),lead.end(),audio.begin()));
+    int crossings = 0;
+    for (int i=72001;i<76800;++i) if(audio[i*2]>=0 && audio[(i-1)*2]<0) ++crossings;
+    CHECK(std::abs(crossings*10-440) < 20);
+    double jump=0;
+    for(size_t i=2;i<audio.size();i+=2) jump=std::max(jump,std::abs(double(audio[i]-audio[i-2])));
+    CHECK(jump<.01);
+    h.pitchGlide->delay=0;
+    CHECK(!transitionSerialize(f).contains("delay_beats"));
+    CHECK(!transitionSerialize(f).contains("tone-play-glide-delay.v1"));
+}
 void note_effects_round_trip_with_required_capability_and_bounded_parameters() {
     auto f = recipe();
     f.tonePlay->effects = TonePlayEffects{};
@@ -451,6 +573,105 @@ void note_tails_preserve_dry_attacks_stop_cleanly_and_never_process_the_backgrou
     p.sustain.reset();
     CHECK(audioFor(p) == hits); // ducking cannot alter a solo C-sharp note
 }
+void vocal_continuation_preserves_the_source_phase_before_wrapping_and_leaves_short_hits_unchanged() {
+    auto t = source();
+    StemSet stems;
+    stems.vocals.resize(t->pcm.size());
+    for (size_t i = 0; i < stems.vocals.size() / 2; ++i)
+        stems.vocals[i*2] = stems.vocals[i*2+1] = int16_t(6000 * std::sin(i * 220 * 6.283185307179586 / kSampleRate));
+    TonePlayPattern p;
+    p.sourceStartBeat = 0; p.sourceEndBeat = 1; p.gain = 1;
+    TonePlaySustain h;
+    h.beat = 0; h.duration = 4; h.gain = 1; h.attackMs = 1;
+    h.loopStartBeat = .4; h.loopEndBeat = .8; h.crossfadeMs = 10;
+    h.continueVocalFromBeat = .1; p.sustain = h;
+    QString error;
+    TonePlayProcessor a, b;
+    CHECK(!a.prepare(*t, p, 0, .5, 0, &error));
+    CHECK(error.contains("stems"));
+    CHECK(a.prepare(*t, p, 0, .5, 0, &error, &stems));
+    CHECK(b.prepare(*t, p, 0, .5, 0, &error, &stems));
+    a.enable(true); b.enable(true);
+    const auto one = render(a, 48000, 1), blocks = render(b, 48000, 257);
+    CHECK(one == blocks);
+    for (int i = 100; i < 3000; ++i)
+        CHECK(std::abs(one[i*2] - stems.vocals[(2400+i)*2]/32768.0f) < .0001);
+    double step = 0;
+    for (int i = 200; i < 48000; ++i) step = std::max(step, std::abs(double(one[i*2]-one[i*2-2])));
+    CHECK(step < .025); // no attack or phase reset at the first or later wraps
+    TonePlayProcessor late;
+    CHECK(late.prepare(*t, p, 0, .5, 0, &error, &stems)); late.enable(true);
+    const auto tail = render(late, 12000, 127, 1, .75);
+    for (int i = 0; i < 12000; ++i) CHECK(std::abs(tail[i*2]-one[(36000+i)*2]) < .0001);
+    p.sustain->enabled = false;
+    p.notes = {{.1, .25, 61, 1}};
+    CHECK(a.prepare(*t, p, 0, .5, 0, &error)); a.enable(true);
+    const auto notes = render(a, 48000, 257);
+    p.sustain.reset();
+    CHECK(b.prepare(*t, p, 0, .5, 0, &error)); b.enable(true);
+    CHECK(notes == render(b, 48000, 257));
+
+    auto f = recipe(); f.tonePlay = p; f.tonePlay->sustain = h; f.endBeat = 5;
+    CHECK(tonePlayNeedsVocalStems(f.tonePlay));
+    const auto yaml = transitionSerialize(f);
+    GvtFile parsed;
+    CHECK(transitionParse(yaml, parsed, &error));
+    CHECK(parsed.requirements.contains("tone-play-vocal-continuation.v1"));
+    CHECK(parsed.unsupportedRequirements.isEmpty());
+    CHECK(transitionSerialize(parsed) == yaml);
+    auto missing = yaml; missing.replace("tone-play-vocal-continuation.v1", "future.v9");
+    CHECK(!transitionParse(missing, parsed, &error));
+    CHECK(error.contains("tone-play-vocal-continuation.v1"));
+    for (double bad : {double(NAN), double(INFINITY), -.1, .8, 1.1}) {
+        f.tonePlay->sustain->continueVocalFromBeat = bad;
+        CHECK(!validateTonePlay(*f.tonePlay, &error));
+    }
+    f.tonePlay->sustain = h; f.tonePlay->sustain->pitch = 57;
+    CHECK(!validateTonePlay(*f.tonePlay, &error));
+    f.tonePlay->sustain = h;
+    auto json = serializeTonePlay(*f.tonePlay);
+    auto hold = json["sustain"].toObject(); hold["continue_vocal_from_beat"] = "0.1"; json["sustain"] = hold;
+    std::optional<TonePlayPattern> parsedPattern;
+    CHECK(!parseTonePlay(json, parsedPattern, &error));
+}
+void vocals_only_sampler_uses_prepared_stems_and_preserves_existing_full_mix_recipes() {
+    auto t = source();
+    auto vocalTrack = std::make_shared<TrackData>(*t);
+    StemSet stems; stems.vocals.resize(t->pcm.size());
+    for (size_t i = 0; i < stems.vocals.size()/2; ++i) {
+        const auto v = int16_t(5000*std::sin(i*220*6.283185307179586/kSampleRate));
+        stems.vocals[2*i]=stems.vocals[2*i+1]=v;
+        vocalTrack->pcm[2*i]=vocalTrack->pcm[2*i+1]=v/32768.0f;
+    }
+    auto p = *recipe().tonePlay;
+    p.vocalsOnly=true;
+    CHECK(tonePlayNeedsVocalStems(p));
+    TonePlayProcessor a,b; QString error;
+    CHECK(!a.prepare(*t,p,0,.5,0,&error)); CHECK(error.contains("stems"));
+    CHECK(a.prepare(*t,p,0,.5,0,&error,&stems)); a.enable(true);
+    const auto isolated=render(a,48000,257);
+    p.vocalsOnly=false;
+    CHECK(b.prepare(*vocalTrack,p,0,.5,0,&error)); b.enable(true);
+    CHECK(isolated==render(b,48000,257));
+    CHECK(a.prepare(*t,p,0,.5,0,&error,&stems)); a.enable(true);
+    CHECK(b.prepare(*t,p,0,.5,0,&error)); b.enable(true);
+    CHECK(render(a,48000,257)==render(b,48000,257));
+    auto f=recipe(); f.tonePlay->vocalsOnly=true;
+    auto yaml=transitionSerialize(f); GvtFile parsed;
+    CHECK(transitionParse(yaml,parsed,&error));
+    CHECK(parsed.tonePlay->vocalsOnly && parsed.unsupportedRequirements.isEmpty());
+    CHECK(transitionSerialize(parsed)==yaml);
+    yaml.replace("tone-play-stem-source.v1","future.v1");
+    CHECK(!transitionParse(yaml,parsed,&error)); CHECK(error.contains("tone-play-stem-source.v1"));
+    for (QJsonValue value : {QJsonValue("drums"),QJsonValue(1),QJsonValue(true)}) {
+        auto json=serializeTonePlay(*f.tonePlay);json["source_stem"]=value;
+        std::optional<TonePlayPattern> result;
+        CHECK(!parseTonePlay(json,result,&error));
+    }
+    f.tonePlay->vocalsOnly=false;
+    CHECK(!transitionSerialize(f).contains("source_stem"));
+    CHECK(!transitionSerialize(f).contains("tone-play-stem-source.v1"));
+}
 } // namespace
 int main(int argc, char **argv) {
     QCoreApplication app(argc, argv);
@@ -463,6 +684,11 @@ int main(int argc, char **argv) {
     replacing_prepared_samples_safely_drains_active_callbacks();
     sustain_is_portable_capability_gated_and_does_not_change_old_notes();
     sustained_voice_runs_under_independent_hits_and_is_block_invariant();
+    hold_glides_are_capability_gated_bounded_and_preserve_unknown_fields();
+    held_pitch_glides_continuously_and_lands_without_retriggering_notes();
+    delayed_glide_holds_both_pitches_and_preserves_continuous_audio();
+    vocal_continuation_preserves_the_source_phase_before_wrapping_and_leaves_short_hits_unchanged();
+    vocals_only_sampler_uses_prepared_stems_and_preserves_existing_full_mix_recipes();
     note_effects_round_trip_with_required_capability_and_bounded_parameters();
     note_tails_preserve_dry_attacks_stop_cleanly_and_never_process_the_background();
     return failures ? 1 : 0;

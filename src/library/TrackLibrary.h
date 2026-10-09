@@ -39,6 +39,16 @@ public:
     void rebuildTransitionGraph(const class TransitionStore& transitions);
     SongCatalog* songCatalog();
 
+    // Real on-disk folders under the scanned root, including empty subfolders.
+    // GUI-thread operations; moves refuse active analysis and never edit audio
+    // tags or transition documents. Cache/catalog migration preserves setup.
+    QString rootDirectory() const;
+    QStringList folderPaths() const;
+    void refreshFolders();
+    bool createFolder(const QString& parent, const QString& name, QString* error);
+    bool moveTracks(const QStringList& paths, const QString& destination, QString* error);
+    bool moveFolder(const QString& source, const QString& destination, QString* error);
+
     // Persist corrected bpm/firstBeatSec into the existing analysis cache.
     // `corrected` must be a ready track in this library. The shared live
     // TrackData is updated and the BPM model cell emits dataChanged.
@@ -59,8 +69,12 @@ signals:
     // Emitted after the rebuildable song -> transition reverse index changes.
     // Smart library views use this to refresh transition coverage.
     void transitionGraphChanged();
+    void foldersChanged();
+    void pathsRelocated(const QMap<QString, QString>& paths);
 private:
     void dispatchAnalysis();
+    bool relocate(const QMap<QString, QString>& files,
+                  const QMap<QString, QString>& audioPaths, QString* error);
 };
 
 // Portable .transition files and readable legacy .gvt files.
@@ -73,6 +87,9 @@ public:
     QString directory() const;
     const std::vector<GvtFile>& all() const;
     void setSongCatalog(SongCatalog* catalog);
+    // Confirmed binding (including legacy identity fallback), or empty. GUI
+    // status caches use this to invalidate only endpoints whose binding changed.
+    QString endpointSongBinding(const GvtFile& file, bool outgoing) const;
     bool matchesEndpoint(const GvtFile& file, bool outgoing,
                          const TrackData& track) const;
     // Transitions matching an ordered (from, to) pair, best match first.

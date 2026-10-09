@@ -61,6 +61,7 @@ constexpr NameEntry kNames[] = {
     {ControlId::TransitionCue8, "transition_cue_8"},
     {ControlId::CrossfaderEnabled, "xfader_enabled"},
     {ControlId::TonePlayEnable, "tone_play_enable"},
+    {ControlId::BeatSync, "beat_sync"},
 };
 } // namespace
 
@@ -68,7 +69,7 @@ bool controlIsTrigger(ControlId id) {
     switch (id) {
         case ControlId::Play: case ControlId::Stop: case ControlId::Cue:
         case ControlId::Load: case ControlId::BrowseSelect:
-        case ControlId::TempoSync:
+        case ControlId::TempoSync: case ControlId::BeatSync:
         case ControlId::HotCue1: case ControlId::HotCue2: case ControlId::HotCue3:
         case ControlId::HotCue4: case ControlId::HotCue5: case ControlId::HotCue6:
         case ControlId::HotCue7: case ControlId::HotCue8:

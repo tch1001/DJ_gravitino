@@ -173,6 +173,16 @@ QString transitionGraphEndpointKey(const GvtTrackRef& endpoint)
     return endpointIdentityKeys(endpoint).front();
 }
 
+bool transitionGraphEndpointsMatch(const GvtTrackRef& left,
+                                   const GvtTrackRef& right)
+{
+    const auto leftKeys=endpointIdentityKeys(left);
+    const auto rightKeys=endpointIdentityKeys(right);
+    return std::any_of(leftKeys.begin(),leftKeys.end(),[&](const QString& key) {
+        return std::find(rightKeys.begin(),rightKeys.end(),key)!=rightKeys.end();
+    });
+}
+
 double transitionGraphEffectiveEndBeat(const GvtFile& file) noexcept
 {
     if (file.endBeat.has_value()) return std::max(0.0, *file.endBeat);

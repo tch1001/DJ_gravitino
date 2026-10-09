@@ -4,8 +4,14 @@ file(GLOB TEST_SRCS CONFIGURE_DEPENDS
 foreach(t ${TEST_SRCS})
     get_filename_component(name ${t} NAME_WE)
     add_executable(${name} ${t})
-    target_link_libraries(${name} PRIVATE gvtcore)
-    if(name STREQUAL "test_library_analysis_queue")
+    if(name STREQUAL "test_ui_layout" OR name STREQUAL "test_app_ipc" OR name STREQUAL "test_library_analysis_queue" OR
+       name STREQUAL "test_library_folders" OR name STREQUAL "test_library_accessibility" OR
+       name STREQUAL "test_transition_video")
+        target_link_libraries(${name} PRIVATE gvtvideo)
+    else()
+        target_link_libraries(${name} PRIVATE gvtcore)
+    endif()
+    if(name STREQUAL "test_library_analysis_queue" OR name STREQUAL "test_library_folders")
         target_sources(${name} PRIVATE
             ${CMAKE_SOURCE_DIR}/src/ui/Theme.cpp
             ${CMAKE_SOURCE_DIR}/src/ui/LibraryWidget.cpp
@@ -34,9 +40,10 @@ foreach(t ${TEST_SRCS})
     elseif(name STREQUAL "test_transition_fields_editor")
         target_sources(${name} PRIVATE ${CMAKE_SOURCE_DIR}/src/ui/TransitionFieldsEditor.cpp)
         target_link_libraries(${name} PRIVATE Qt6::Widgets)
-    elseif(name STREQUAL "test_ui_layout")
+    elseif(name STREQUAL "test_ui_layout" OR name STREQUAL "test_app_ipc")
         target_sources(${name} PRIVATE
             ${CMAKE_SOURCE_DIR}/src/ui/MainWindow.cpp
+            ${CMAKE_SOURCE_DIR}/src/ui/AppControl.cpp
             ${CMAKE_SOURCE_DIR}/src/ui/Theme.cpp
             ${CMAKE_SOURCE_DIR}/src/ui/DeckWidget.cpp
             ${CMAKE_SOURCE_DIR}/src/ui/DetailWaveformView.cpp
@@ -49,7 +56,10 @@ foreach(t ${TEST_SRCS})
             ${CMAKE_SOURCE_DIR}/src/ui/SetRenderWindow.cpp
             ${CMAKE_SOURCE_DIR}/src/ui/TransitionGraphWindow.cpp
             ${CMAKE_SOURCE_DIR}/src/ui/Flx4TutorialWidget.cpp)
-        target_link_libraries(${name} PRIVATE Qt6::Widgets)
+        target_link_libraries(${name} PRIVATE gvtipc Qt6::Widgets)
+    endif()
+    if(name STREQUAL "test_local_ipc")
+        target_link_libraries(${name} PRIVATE gvtipc)
     endif()
     add_test(NAME ${name} COMMAND ${name})
 endforeach()

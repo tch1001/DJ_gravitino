@@ -19,6 +19,7 @@
 #include <QPainter>
 #include <QPushButton>
 #include <QScrollBar>
+#include <QSlider>
 #include <QScrollArea>
 #include <QSignalBlocker>
 #include <QVBoxLayout>
@@ -373,6 +374,17 @@ class TonePianoRoll final : public QAbstractScrollArea {
             p.setBrush(QColor(140, 90, 210, 65));
             p.drawRoundedRect(r, 2, 2);
             p.drawText(r.adjusted(4, 0, -3, 0), Qt::AlignRight | Qt::AlignVCenter, "BACKGROUND HOLD");
+            if (h.pitchGlide) {
+                const auto start = noteRect({h.beat + h.pitchGlide->delay, 0, h.pitch, h.gain});
+                const auto end = noteRect({h.beat + h.pitchGlide->delay + h.pitchGlide->duration, 0,
+                                            h.pitchGlide->toPitch, h.gain});
+                p.setPen(QPen(QColor("#dfbaff"), 2));
+                const QPointF landing(end.left(), end.center().y());
+                const QPointF departure(start.left(), r.center().y());
+                p.drawLine(QPointF(r.left(), r.center().y()), departure);
+                p.drawLine(departure, landing);
+                p.drawLine(landing, QPointF(r.right(), landing.y()));
+            }
         }
         for (int i = 0; i < int(pattern.notes.size()); ++i) {
             const auto r = noteRect(pattern.notes[i]);
@@ -822,6 +834,11 @@ TonePlayEditor::TonePlayEditor(TransitionEditorDocument *doc, QWidget *parent)
         notePitch_->addItem(tonePlayPitchName(n), n);
     }
     gain_ = spin("toneGain", 0, 1, 2);
+    volumeFader_ = new QSlider(Qt::Horizontal);
+    volumeFader_->setObjectName("toneVolumeFader");
+    volumeFader_->setRange(0, 100);
+    volumeFader_->setMinimumWidth(120);
+    volumeFader_->setToolTip(tr("Tone volume: 0% mutes sampled notes and the background hold; 100% is full level. Saved with this transition."));
     replace_ = new QCheckBox(tr("Replace outgoing audio during phrase"));
     replace_->setObjectName("toneReplaceOutgoing");
     replace_->setToolTip(
@@ -829,11 +846,16 @@ TonePlayEditor::TonePlayEditor(TransitionEditorDocument *doc, QWidget *parent)
            "ducked between the first and last note; incoming audio stays unchanged."));
     instrument->addWidget(new QLabel(tr("Sample root")));
     instrument->addWidget(root_);
-    instrument->addWidget(new QLabel(tr("Level")));
+    instrument->addWidget(new QLabel(tr("Tone volume")));
+    instrument->addWidget(volumeFader_);
     instrument->addWidget(gain_);
     instrument->addWidget(replace_);
     instrument->addStretch();
     layout->addLayout(instrument);
+    vocalsOnly_ = new QCheckBox(tr("Vocals only · sample the isolated voice"));
+    vocalsOnly_->setObjectName("toneVocalsOnly");
+    vocalsOnly_->setToolTip(tr("Requires prepared outgoing stems. Preview slice, piano notes and the hold use the vocal stem instead of pitching the drums and backing track. The source waveform still shows the full song for navigation."));
+    layout->addWidget(vocalsOnly_);
     auto *effectsGroup = new QGroupBox(tr("SHORT-NOTE TAILS · background hold stays dry"));
     auto *effectsLayout = new QGridLayout(effectsGroup);
     effectsEnabled_ = new QCheckBox(tr("Reverb / echo"));
@@ -868,10 +890,10 @@ TonePlayEditor::TonePlayEditor(TransitionEditorDocument *doc, QWidget *parent)
     editSustain_->setToolTip(tr("Drag the purple region inside your amber slice. Choose only the steady vowel, not the consonant. The short-note slice stays unchanged."));
     sustainPreview_ = new QPushButton(tr("▶ Preview hold"));
     sustainPreview_->setObjectName("tonePreviewSustain");
-    sustainPreview_->setToolTip(tr("Hear only the held vowel for up to eight beats. Preview mix hears both layers together."));
-    holdLayout->addWidget(sustainEnabled_, 0, 0, 1, 3);
-    holdLayout->addWidget(editSustain_, 0, 3, 1, 3);
-    holdLayout->addWidget(sustainPreview_, 0, 6, 1, 2);
+    sustainPreview_->setToolTip(tr("Hear the held vowel opening and its full pitch glide in isolation. Preview mix hears both layers together."));
+    holdLayout->addWidget(sustainEnabled_, 0, 0, 1, 2);
+    holdLayout->addWidget(editSustain_, 0, 2, 1, 2);
+    holdLayout->addWidget(sustainPreview_, 0, 4, 1, 2);
     holdBeat_ = spin("toneHoldBeat", 0, 16384, 6);
     holdDuration_ = spin("toneHoldDuration", 1.0 / 64, 256, 6);
     holdGain_ = spin("toneHoldGain", 0, 1, 3);
@@ -889,15 +911,42 @@ TonePlayEditor::TonePlayEditor(TransitionEditorDocument *doc, QWidget *parent)
     };
     field(1, 0, tr("At beat"), holdBeat_);
     field(1, 2, tr("Length"), holdDuration_);
-    field(1, 4, tr("Pitch"), holdPitch_);
-    field(1, 6, tr("Level"), holdGain_);
+    field(1, 4, tr("Level"), holdGain_);
     field(2, 0, tr("Vowel IN"), loopStart_);
     field(2, 2, tr("OUT"), loopEnd_);
     field(2, 4, tr("Join ms"), crossfade_);
     field(3, 0, tr("Fade in ms"), attack_);
     field(3, 2, tr("Fade out ms"), release_);
+    field(3, 4, tr("Start note"), holdPitch_);
     auto *holdHint = new QLabel(tr("Purple: held voice · Green: short hits"));
-    holdLayout->addWidget(holdHint, 3, 4, 1, 4);
+    holdHint->setWordWrap(true);
+    holdLayout->addWidget(holdHint, 7, 0, 1, 6);
+    continueVocal_ = new QCheckBox(tr("Continue live vowel"));
+    continueVocal_->setObjectName("toneContinueVocal");
+    continueBeat_ = spin("toneContinueVocalBeat", -1000000, 1000000, 6);
+    holdLayout->addWidget(continueVocal_, 6, 0, 1, 2);
+    field(6, 2, tr("From song beat"), continueBeat_);
+    auto *vocalHint = new QLabel(tr("Uses vocal stem"));
+    holdLayout->addWidget(vocalHint, 6, 4, 1, 2);
+    continueVocal_->setToolTip(tr("Continue from the vocal's current source position, then hold the vowel without restarting it. Requires prepared stems and native/root Start note. Short hits are unchanged. Fade the outgoing vocal down as this hold fades up."));
+    continueBeat_->setToolTip(tr("Canonical song beat heard at the handoff. Usually outgoing entry beat + At beat; check the source waveform when transport jumps or loops. Must be inside the slice before vowel OUT."));
+    glideEnabled_ = new QCheckBox(tr("Glide pitch"));
+    glideEnabled_->setObjectName("toneHoldGlideEnabled");
+    glidePitch_ = new QComboBox;
+    glidePitch_->setObjectName("toneHoldGlidePitch");
+    for (int n = 24; n <= 96; ++n) glidePitch_->addItem(tonePlayPitchName(n), n);
+    glideDuration_ = spin("toneHoldGlideDuration", 1.0 / 64, 256, 6);
+    glideDelay_ = spin("toneHoldGlideDelay", 0, 256, 6);
+    holdLayout->addWidget(glideEnabled_, 4, 0, 1, 2);
+    field(4, 2, tr("To note"), glidePitch_);
+    field(4, 4, tr("Over beats"), glideDuration_);
+    auto *glideHint = new QLabel(tr("Then holds the target note"));
+    glideHint->setWordWrap(true);
+    field(5, 0, tr("Wait before"), glideDelay_);
+    holdLayout->addWidget(glideHint, 5, 2, 1, 4);
+    glideEnabled_->setToolTip(tr("Smoothly moves from Start note to To note, without retriggering the vowel. Short-note pitches stay unchanged."));
+    glideDuration_->setToolTip(tr("Time spent moving between pitches, after Wait before. Pitch stays at the target afterward; place the first short note later to leave a pause after the glide."));
+    glideDelay_->setToolTip(tr("Beats to keep the starting pitch before the glide begins. The vowel and its phase remain continuous."));
     holdBeat_->setToolTip(tr("Start on the transition timeline, in beats."));
     holdDuration_->setToolTip(tr("Total hold length in transition beats, including its fades."));
     holdGain_->setToolTip(tr("Background level relative to the instrument Level. Does not change the short-note velocities."));
@@ -1030,11 +1079,21 @@ TonePlayEditor::TonePlayEditor(TransitionEditorDocument *doc, QWidget *parent)
         p.rootNote = root_->currentData().toInt();
         p.gain = gain_->value();
         p.replaceOutgoing = replace_->isChecked();
+        p.vocalsOnly = vocalsOnly_->isChecked();
         commit(p, tr("Edit tone instrument"));
     };
     for (auto *s : {start_, end_, gain_})
         connect(s, &QDoubleSpinBox::editingFinished, this, settings);
+    connect(volumeFader_, &QSlider::valueChanged, this, [this](int value) {
+        if (refreshing_) return;
+        gain_->setValue(value / 100.0);
+    });
+    connect(volumeFader_, &QSlider::sliderReleased, this, settings);
+    connect(volumeFader_, &QSlider::valueChanged, this, [this, settings](int) {
+        if (!volumeFader_->isSliderDown()) settings();
+    });
     connect(root_, &QComboBox::currentIndexChanged, this, settings);
+    connect(vocalsOnly_, &QCheckBox::toggled, this, settings);
     connect(replace_, &QCheckBox::toggled, this, settings);
     connect(effectsEnabled_, &QCheckBox::toggled, this, [this](bool on) {
         if (refreshing_) return;
@@ -1076,11 +1135,27 @@ TonePlayEditor::TonePlayEditor(TransitionEditorDocument *doc, QWidget *parent)
         h.pitch = holdPitch_->currentData().toInt(); h.gain = holdGain_->value();
         h.loopStartBeat = loopStart_->value(); h.loopEndBeat = loopEnd_->value();
         h.crossfadeMs = crossfade_->value(); h.attackMs = attack_->value(); h.releaseMs = release_->value();
+        if (continueVocal_->isChecked()) {
+            h.continueVocalFromBeat = continueBeat_->value();
+            h.pitch = p.rootNote;
+        } else h.continueVocalFromBeat.reset();
+        if (glideEnabled_->isChecked()) {
+            if (!h.pitchGlide) h.pitchGlide = TonePlayPitchGlide{};
+            h.pitchGlide->toPitch = glidePitch_->currentData().toInt();
+            h.pitchGlide->duration = glideDuration_->value();
+            h.pitchGlide->delay = glideDelay_->value();
+        } else h.pitchGlide.reset();
         commit(p, tr("Edit background hold"));
     };
     for (auto *s : {holdBeat_, holdDuration_, holdGain_, loopStart_, loopEnd_, crossfade_, attack_, release_})
         connect(s, &QDoubleSpinBox::editingFinished, this, holdSettings);
     connect(holdPitch_, &QComboBox::currentIndexChanged, this, holdSettings);
+    connect(glideEnabled_, &QCheckBox::toggled, this, holdSettings);
+    connect(glidePitch_, &QComboBox::currentIndexChanged, this, holdSettings);
+    connect(glideDuration_, &QDoubleSpinBox::editingFinished, this, holdSettings);
+    connect(glideDelay_, &QDoubleSpinBox::editingFinished, this, holdSettings);
+    connect(continueVocal_, &QCheckBox::toggled, this, holdSettings);
+    connect(continueBeat_, &QDoubleSpinBox::editingFinished, this, holdSettings);
     const auto noteEdit = [this] {
         if (refreshing_ || roll_->selected < 0 ||
             roll_->selected >= int(roll_->pattern.notes.size()))
@@ -1123,10 +1198,20 @@ bool TonePlayEditor::commit(TonePlayPattern p, const QString &description) {
             f.requirements = {"timeline.v1", "temporary-cues.v1"};
         if (!f.requirements.contains("tone-play.v1"))
             f.requirements.append("tone-play.v1");
+        if (p.vocalsOnly && !f.requirements.contains("tone-play-stem-source.v1"))
+            f.requirements.append("tone-play-stem-source.v1");
         if (p.sustain && !f.requirements.contains("tone-play-sustain.v1"))
             f.requirements.append("tone-play-sustain.v1");
         if (p.effects && !f.requirements.contains("tone-play-effects.v1"))
             f.requirements.append("tone-play-effects.v1");
+        if (p.sustain && p.sustain->pitchGlide && !f.requirements.contains("tone-play-glide.v1"))
+            f.requirements.append("tone-play-glide.v1");
+        if (p.sustain && p.sustain->pitchGlide && p.sustain->pitchGlide->delay > 0 &&
+            !f.requirements.contains("tone-play-glide-delay.v1"))
+            f.requirements.append("tone-play-glide-delay.v1");
+        if (p.sustain && p.sustain->continueVocalFromBeat &&
+            !f.requirements.contains("tone-play-vocal-continuation.v1"))
+            f.requirements.append("tone-play-vocal-continuation.v1");
         if (p.enabled && f.endBeat && *f.endBeat < tonePlayEndBeat(p))
             f.endBeat = tonePlayEndBeat(p);
     });
@@ -1170,7 +1255,10 @@ void TonePlayEditor::refresh() {
     end_->setValue(p.sourceEndBeat);
     root_->setCurrentIndex(root_->findData(p.rootNote));
     gain_->setValue(p.gain);
+    volumeFader_->setValue(qRound(p.gain * 100));
     replace_->setChecked(p.replaceOutgoing);
+    vocalsOnly_->setChecked(p.vocalsOnly);
+    vocalsOnly_->setEnabled(enabled_->isChecked());
     const auto fx = p.effects.value_or(TonePlayEffects{});
     effectsEnabled_->setChecked(p.effects && fx.enabled);
     effectsEnabled_->setEnabled(enabled_->isChecked());
@@ -1186,11 +1274,25 @@ void TonePlayEditor::refresh() {
     holdGain_->setValue(h.gain); holdPitch_->setCurrentIndex(holdPitch_->findData(h.pitch));
     loopStart_->setValue(h.loopStartBeat); loopEnd_->setValue(h.loopEndBeat);
     crossfade_->setValue(h.crossfadeMs); attack_->setValue(h.attackMs); release_->setValue(h.releaseMs);
+    glideEnabled_->setChecked(h.pitchGlide.has_value());
+    const auto glide = h.pitchGlide.value_or(TonePlayPitchGlide{h.pitch, std::min(4.0, h.duration)});
+    glidePitch_->setCurrentIndex(glidePitch_->findData(glide.toPitch));
+    glideDuration_->setValue(glide.duration);
+    glideDelay_->setValue(glide.delay);
+    continueVocal_->setChecked(h.continueVocalFromBeat.has_value());
+    continueBeat_->setValue(h.continueVocalFromBeat.value_or(p.sourceStartBeat));
     const bool holdOn = enabled_->isChecked() && sustainEnabled_->isChecked();
     if (!holdOn) editSustain_->setChecked(false);
     for (QWidget *w : std::initializer_list<QWidget *>{editSustain_, sustainPreview_, holdBeat_, holdDuration_,
             holdPitch_, holdGain_, loopStart_, loopEnd_, crossfade_, attack_, release_})
         w->setEnabled(holdOn);
+    glideEnabled_->setEnabled(holdOn);
+    continueVocal_->setEnabled(holdOn);
+    continueBeat_->setEnabled(holdOn && continueVocal_->isChecked());
+    holdPitch_->setEnabled(holdOn && !continueVocal_->isChecked());
+    glidePitch_->setEnabled(holdOn && glideEnabled_->isChecked());
+    glideDuration_->setEnabled(holdOn && glideEnabled_->isChecked());
+    glideDelay_->setEnabled(holdOn && glideEnabled_->isChecked());
     sample_->pattern = p;
     sample_->update();
     const double length = p.sourceEndBeat - p.sourceStartBeat;
@@ -1209,7 +1311,7 @@ void TonePlayEditor::refresh() {
     roll_->endBeat = document_->effectiveEndBeat();
     roll_->ranges();
     roll_->viewport()->update();
-    for (QWidget *w : std::initializer_list<QWidget *>{sample_, roll_, start_, end_, root_, gain_,
+    for (QWidget *w : std::initializer_list<QWidget *>{sample_, roll_, start_, end_, root_, gain_, volumeFader_,
                                                        replace_, snap_})
         w->setEnabled(enabled_->isChecked());
     help_->setText(tr(

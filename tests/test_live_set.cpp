@@ -1,5 +1,5 @@
 // Protect the public program bus from preparation and prove streamed sets use
-// the export scheduler, with safe append-only changes and bounded buffering.
+// the export scheduler; live decks support independent control and queue edits.
 #include "SetRenderFixtures.h"
 #include "audio/AudioDeviceTestAccess.h"
 #include "transitions/LiveSetSession.h"
@@ -21,7 +21,13 @@ struct Constant : AudioPreviewSource {
 void preparation_and_editor_audio_never_reach_the_live_program() {
     ControlBus bus; AudioEngine engine(&bus); Constant program(.125f),preview(.75f);
     QString error;
-    CHECK(!engine.acquireLiveProgram(&program,&error));
+    CHECK(engine.acquireLiveProgram(&program,&error));
+    float mutedOutput[512]{};
+    CHECK(engine.acquireExclusivePreview(&preview,&error));
+    engine.renderOffline(mutedOutput,256);
+    for(float value:mutedOutput) CHECK(value==.125f);
+    engine.releaseExclusivePreview(&preview);
+    CHECK(engine.releaseLiveProgram(&program,&error));
     detail::AudioDeviceTestAccess::setOfflineHeadphones(engine,true);
     CHECK(engine.acquireLiveProgram(&program,&error));
     CHECK(!engine.acquireLiveProgram(&preview,&error));
@@ -51,7 +57,18 @@ void preparation_and_editor_audio_never_reach_the_live_program() {
     engine.releaseExclusivePreview(&preview);
     bus.dispatch({0,ControlId::Stop,1},Origin::Midi);
     CHECK(engine.releaseLiveProgram(&program,&error)); CHECK(!engine.liveProgramActive());
-    CHECK(!engine.acquireLiveProgram(&program,&error));
+    CHECK(engine.acquireLiveProgram(&program,&error));
+    CHECK(engine.switchPreparationOutput("__muted__",&error));
+    CHECK(engine.preparationOutputPreference()=="__muted__");
+    CHECK(engine.preparationOutputName().isEmpty());
+    CHECK(engine.acquireExclusivePreview(&preview,&error));
+    engine.renderOfflineFourChannel(channels,256);
+    for(int i=0;i<256;++i) {
+        CHECK(channels[4*i]==.125f);
+        CHECK(channels[4*i+2]==0 && channels[4*i+3]==0);
+    }
+    engine.releaseExclusivePreview(&preview);
+    CHECK(engine.releaseLiveProgram(&program,&error));
 }
 
 void stream_audio_matches_export_and_append_preserves_the_accepted_prefix(const SetRenderRequest& request,const QString& root) {
@@ -68,7 +85,7 @@ void stream_audio_matches_export_and_append_preserves_the_accepted_prefix(const 
         difference=std::max(difference,std::fabs(double(decoded[i]-streamed[i])));
     CHECK(difference<.00007);
     auto shortSet=request; shortSet.transitions.resize(1);
-    for(int scenario=0;scenario<3;++scenario) {
+    for(int scenario=0;scenario<4;++scenario) {
         bool tail=false,sent=false,accepted=false; QString message;
         int transitions=0; qint64 frames=0,tailFrame=0;
         hooks.write=[&](const float*,int n){frames+=n;return true;};
@@ -80,17 +97,18 @@ void stream_audio_matches_export_and_append_preserves_the_accepted_prefix(const 
             if(!tail || sent || (scenario==2 && frames<tailFrame+3*kSampleRate)) return {};
             sent=true; auto update=request;
             if(scenario==1) update.transitions[0].name="Edited accepted recipe";
+            if(scenario==3) update.transitions[1]=setFixtureTransition(update.assets[0],update.assets[2]);
             return update;
         };
         hooks.appendResult=[&](bool ok,const QString& why){accepted=ok;message=why;};
         const auto result=streamTransitionSet(shortSet,hooks);
-        CHECK(result.completed); CHECK(sent); CHECK(accepted==(scenario==0));
-        CHECK(transitions==(scenario==0 ? 2 : 1));
+        CHECK(result.completed); CHECK(sent); CHECK(accepted==(scenario==0 || scenario==3));
+        CHECK(transitions==(scenario==0 || scenario==3 ? 2 : 1));
         if(scenario==1) CHECK(message.contains("changed or reordered"));
         if(scenario==2) CHECK(message.contains("Too late"));
     }
 }
-void realtime_ring_pauses_and_finishes_without_returning_prep_to_speakers(const SetRenderRequest& request) {
+void realtime_decks_pause_and_finish_without_returning_prep_to_speakers(const SetRenderRequest& request) {
     ControlBus bus; AudioEngine engine(&bus);
     detail::AudioDeviceTestAccess::setOfflineHeadphones(engine,true);
     LiveSetSession session(&engine); QString error;
@@ -110,20 +128,176 @@ void realtime_ring_pauses_and_finishes_without_returning_prep_to_speakers(const 
     CHECK(session.protectedRouting()); // EOF retains the isolation lease
     engine.renderOffline(out,1024); for(float v:out) CHECK(v==0);
     CHECK(session.leave(&error)); CHECK(!session.protectedRouting());
-    // A slow-clock version fills the ring without needing long fixture files.
-    auto longSet=request;
-    for(auto& f:longSet.transitions) {
-        f.masterBpm=30;
-        f.initialFrom.tempoRatio=.25; f.initialTo.tempoRatio=.25;
+    // Live deck transport, mixer and manual takeover remain independent.
+    CHECK(session.startAt(request,1,true,&error));
+    limit.restart();
+    while((!session.liveEngine()->deck(0).track() || session.liveEngine()->deck(0).track()->title!="Fixture B") && limit.elapsed()<5000) { QCoreApplication::processEvents(); QThread::msleep(1); }
+    CHECK(session.liveEngine()->deck(0).track());
+    if(session.liveEngine()->deck(0).track()) CHECK(session.liveEngine()->deck(0).track()->title=="Fixture B");
+    CHECK(!engine.deck(0).track());
+    session.liveBus()->dispatch({0,ControlId::Fader,.37},Origin::Ui);
+    CHECK(!session.automatic()); CHECK(session.running());
+    CHECK(std::abs(session.liveEngine()->deck(0).fader.load()-.37)<.001);
+    bus.dispatch({0,ControlId::Fader,.81},Origin::Ui);
+    CHECK(std::abs(session.liveEngine()->deck(0).fader.load()-.37)<.001);
+    QCoreApplication::processEvents(); QThread::msleep(15); QCoreApplication::processEvents();
+    CHECK(std::abs(session.liveEngine()->deck(0).fader.load()-.37)<.001);
+    auto rearranged=request; std::reverse(rearranged.transitions.begin(),rearranged.transitions.end());
+    CHECK(session.updateUpcoming(rearranged,&error));
+    session.stop(); CHECK(session.leave(&error));
+    CHECK(session.startAt(request,2,false,&error));
+    limit.restart();
+    while(!session.liveEngine()->deck(0).track() || session.liveEngine()->deck(0).track()->title!="Fixture C") {
+        if(limit.elapsed()>5000) break;
+        QCoreApplication::processEvents(); QThread::msleep(1);
     }
-    CHECK(session.start(longSet,&error));
-    limit.restart();
-    while(session.bufferedSeconds()<29.99 && limit.elapsed()<5000) { QCoreApplication::processEvents(); QThread::msleep(1); }
-    CHECK(session.bufferedSeconds()>29.9 && session.bufferedSeconds()<=30.0);
-    session.stop();
-    limit.restart();
-    while(!session.leave(&error) && limit.elapsed()<5000) { QCoreApplication::processEvents(); QThread::msleep(1); }
-    CHECK(!session.protectedRouting());
+    CHECK(session.liveEngine()->deck(0).track()->title=="Fixture C");
+    session.stop(); CHECK(session.leave(&error));
+    // Restarting manual transport after stop must render these decks again.
+    session.liveEngine()->deck(0).seekSec(0);
+    session.liveBus()->dispatch({0,ControlId::Play,1},Origin::Ui);
+    CHECK(session.running() && !session.automatic() && session.protectedRouting());
+    engine.renderOffline(out,1024);
+    CHECK(session.liveEngine()->deck(0).positionSec()>0);
+    session.stop(); CHECK(session.leave(&error));
+}
+void live_edits_and_later_starts(const SetRenderRequest& request) {
+    ControlBus bus; AudioEngine engine(&bus); LiveSetSession session(&engine); QString error;
+    float out[1024]{};
+    const auto wait=[&](auto done,bool render) {
+        QElapsedTimer limit; limit.start();
+        while(!done() && limit.elapsed()<10000) {
+            QCoreApplication::processEvents();
+            if(render) engine.renderOffline(out,512);
+            QThread::msleep(1);
+        }
+        CHECK(done());
+    };
+    auto shortSet=request; shortSet.transitions.resize(1);
+    CHECK(session.start(shortSet,&error));
+    wait([&]{return !session.status().contains("Loading");},false);
+    const double position=session.liveEngine()->deck(0).positionSec();
+    auto replacement=shortSet;
+    replacement.transitions[0]=setFixtureTransition(request.assets[0],request.assets[2]);
+    CHECK(session.updateUpcoming(replacement,&error));
+    CHECK(session.liveEngine()->deck(0).positionSec()==position);
+    wait([&]{return !session.running();},true);
+    CHECK(session.liveEngine()->deck(session.currentDeck()).track()->title=="Fixture C");
+    CHECK(session.leave(&error));
+
+    auto missingEarlier=request;
+    missingEarlier.transitions[0].events.push_back({1,Role::FromDeck,ControlId::StemBass,0,Curve::Step});
+    CHECK(!planTransitionSet(missingEarlier).valid());
+    CHECK(session.startAt(missingEarlier,0,false,&error,true)); // begin at B, skipping A
+    wait([&]{return !session.status().contains("Loading");},false);
+    CHECK(session.running());
+    CHECK(session.liveEngine()->deck(0).track()->title=="Fixture B");
+    session.pause(true);
+    session.liveBus()->dispatch({0,ControlId::EqLow,.2},Origin::Ui);
+    CHECK(!session.automatic() && session.paused()); // touching a paused mixer cannot unpause it
+    session.stop(); CHECK(session.leave(&error));
+
+}
+void live_entries_fire_on_forward_crossings_after_manual_rewinds(const SetRenderRequest& request) {
+    ControlBus bus; AudioEngine engine(&bus); LiveSetSession session(&engine); QString error;
+    auto set=request; set.transitions.resize(1);
+    int starts=0;
+    QObject::connect(session.liveBus(),&ControlBus::eventDispatched,&session,[&](const ControlEvent& e,Origin origin) {
+        if(origin==Origin::Replay && e.deck==0 && e.id==ControlId::Play && e.value>.5) ++starts;
+    });
+    int markers=0;
+    QObject::connect(&session,&LiveSetSession::transitionMarkersChanged,&session,[&] { ++markers; });
+    float out[512]{};
+    const auto pump=[&](int iterations,bool render) {
+        for(int i=0;i<iterations;++i) {
+            if(render) engine.renderOffline(out,256);
+            QThread::msleep(1); QCoreApplication::processEvents();
+        }
+    };
+    CHECK(session.start(set,&error));
+    QElapsedTimer limit; limit.start();
+    while(session.status().contains("Loading") && limit.elapsed()<5000) pump(1,false);
+    CHECK(session.currentTransition()); CHECK(session.transitionTrack(0) && session.transitionTrack(1));
+    CHECK(markers>0); CHECK(session.transitionStatus().contains("in 8.0 beats"));
+    auto& deck=session.liveEngine()->deck(0);
+    // Jumping beyond the entry cannot fire it, repeatedly polling beyond it
+    // cannot fire it, and the song must continue instead of sticking there.
+    session.liveBus()->dispatch({0,ControlId::Fader,0},Origin::Ui);
+    session.liveBus()->dispatch({0,ControlId::Tempo,3.7},Origin::Ui);
+    deck.seekSec(4.25); pump(25,true);
+    CHECK(starts==0); CHECK(deck.positionSec()>4.25);
+    CHECK(session.transitionStatus().contains("passed"));
+    CHECK(deck.fader.load()==0); CHECK(!session.automatic());
+    deck.seekSec(3.94); pump(15,false);
+    CHECK(starts==0); CHECK(session.transitionStatus().contains("in "));
+    pump(30,true);
+    CHECK(starts==1); CHECK(session.automatic());
+    CHECK(session.transitionStatus().contains("Transition playing"));
+    // Taking over a transition after it started must allow that same entry
+    // to fire again, but only after rewinding and crossing it afresh.
+    session.liveBus()->dispatch({0,ControlId::Fader,0},Origin::Midi);
+    pump(15,true); CHECK(starts==1);
+    deck.seekSec(3.94); pump(30,true); CHECK(starts==2);
+    pump(20,true); CHECK(starts==2);
+    // A replaced incoming song belongs to the DJ; the old transition cannot
+    // overwrite it or retain misleading waveform markers.
+    session.liveEngine()->deck(1).loadTrack(std::make_shared<TrackData>(*request.assets[2]));
+    session.takeControl(false);
+    CHECK(!session.transitionTrack(1)); CHECK(session.transitionStatus().isEmpty());
+    deck.seekSec(3.94); pump(35,true); CHECK(starts==2);
+    session.stop(); CHECK(!session.currentTransition()); CHECK(session.leave(&error));
+}
+void automatic_transitions_resume_after_separated_fades(const SetRenderRequest& request) {
+    for(int scenario=0;scenario<4;++scenario) {
+        auto set=request;
+        if(scenario==0 || scenario==3)
+            set.transitions[1]=setFixtureTransition(set.assets[0],set.assets[2]);
+        else
+            set.transitions[1].anchorFromBeat=scenario==1 ? 1 : 4;
+        set.transitions.push_back(setFixtureTransition(set.assets[2],set.assets[1]));
+        const auto plan=planTransitionSet(set);
+        CHECK(plan.valid()); CHECK(plan.restartBefore[1]); CHECK(!plan.restartBefore[2]);
+        ControlBus bus; AudioEngine engine(&bus); LiveSetSession session(&engine); QString error;
+        std::vector<int> fired;
+        QObject::connect(&session,&LiveSetSession::transitionMarkersChanged,&session,[&] {
+            if(session.transitionStatus().contains("Transition playing")) fired.push_back(session.currentRow());
+        });
+        bool restarted=false, edited=false;
+        int reloads=0;
+        QObject::connect(&session,&LiveSetSession::tracksChanged,&session,[&](int deck) {
+            if(session.currentRow()==1 && deck==session.currentDeck() &&
+               session.liveEngine()->deck(deck).track()->filePath==plan.tracks[plan.outgoingTracks[1]]->filePath) {
+                restarted=true; ++reloads;
+            }
+        });
+        // Starting from the first incoming song also needs the same fade join.
+        CHECK(session.startAt(set,0,false,&error,scenario==3));
+        float out[2048]{};
+        QElapsedTimer limit; limit.start();
+        while(session.running() && session.elapsedSeconds()<65 && limit.elapsed()<10000) {
+            QCoreApplication::processEvents();
+            if(restarted && !edited && !session.status().contains("Loading")) {
+                CHECK(session.currentTransition());
+                CHECK(session.transitionStatus().contains("in "));
+                // Replanning the remaining set must not resurrect the fade
+                // instruction for the song we have already restarted.
+                if(scenario==0) {
+                    auto update=set; update.transitions[2].name="Updated upcoming entry";
+                    CHECK(session.updateUpcoming(update,&error));
+                    CHECK(session.transitionStatus().contains("in "));
+                }
+                edited=true;
+            }
+            engine.renderOffline(out,1024);
+            QThread::msleep(1);
+        }
+        CHECK(restarted); CHECK(edited); CHECK(reloads==1);
+        CHECK(!session.running()); CHECK(session.automatic());
+        CHECK((fired==(scenario==3 ? std::vector<int>{1,2} : std::vector<int>{0,1,2})));
+        CHECK(session.currentRow()==3);
+        CHECK(session.liveEngine()->deck(session.currentDeck()).track()->title=="Fixture B");
+        session.stop(); CHECK(session.leave(&error));
+    }
 }
 }
 int main(int argc,char** argv) {
@@ -133,6 +307,9 @@ int main(int argc,char** argv) {
     const auto request=setFixtureRequest(dir.path()); CHECK(request.assets.size()==3);
     preparation_and_editor_audio_never_reach_the_live_program();
     stream_audio_matches_export_and_append_preserves_the_accepted_prefix(request,dir.path());
-    realtime_ring_pauses_and_finishes_without_returning_prep_to_speakers(request);
+    realtime_decks_pause_and_finish_without_returning_prep_to_speakers(request);
+    live_edits_and_later_starts(request);
+    live_entries_fire_on_forward_crossings_after_manual_rewinds(request);
+    automatic_transitions_resume_after_separated_fades(request);
     std::printf("Live queue: %d failures\n",failures); return failures ? 1 : 0;
 }
