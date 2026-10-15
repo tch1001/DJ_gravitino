@@ -101,6 +101,30 @@ void real_backend_stop_and_notifications_reopen_without_resetting_decks()
     engine.stopDevice(); engine.refreshOutputDevices();
     CHECK(!detail::AudioDeviceTestAccess::backendActive(engine));
 }
+void preparation_can_share_main_and_recover_without_a_second_device()
+{
+    ControlBus bus; AudioEngine engine(&bus); QString error;
+    CHECK(detail::AudioDeviceTestAccess::useNullBackend(engine));
+    CHECK(engine.switchPreparationOutput("__master__",&error));
+    CHECK(engine.preparationSharesMaster()); CHECK(!engine.headphoneOutputAvailable());
+    CHECK(engine.start(&error));
+    const auto name=engine.outputDeviceName(); CHECK(!name.isEmpty());
+    CHECK(engine.headphoneOutputAvailable() && engine.preparationOutputName()==name);
+    CHECK(engine.switchPreparationOutput(name,&error)); // exact same device is allowed
+    CHECK(error.isEmpty() && engine.preparationSharesMaster());
+    CHECK(engine.headphoneOutputAvailable() && engine.preparationOutputName()==name);
+    detail::AudioDeviceTestAccess::stopBackend(engine); engine.refreshOutputDevices();
+    CHECK(detail::AudioDeviceTestAccess::backendActive(engine));
+    CHECK(engine.preparationSharesMaster() && engine.preparationOutputName()==name);
+    CHECK(engine.switchPreparationOutput("__muted__",&error));
+    CHECK(!engine.preparationSharesMaster() && !engine.headphoneOutputAvailable());
+    CHECK(!engine.switchPreparationOutput("Missing preparation device",&error));
+    CHECK(!engine.preparationSharesMaster() && engine.preparationOutputName().isEmpty());
+    engine.refreshOutputDevices(); CHECK(!engine.preparationSharesMaster()); // no implicit fallback
+    CHECK(engine.switchPreparationOutput("__master__",&error));
+    CHECK(error.isEmpty() && engine.headphoneOutputAvailable());
+    engine.stopDevice(); CHECK(!engine.headphoneOutputAvailable());
+}
 }
 int main(int argc,char** argv)
 {
@@ -108,5 +132,6 @@ int main(int argc,char** argv)
     explicit_headphones_wait_for_the_same_output_while_default_follows_macos();
     recovery_reopens_stale_or_changed_streams_but_leaves_healthy_and_offline_ones_alone();
     real_backend_stop_and_notifications_reopen_without_resetting_decks();
+    preparation_can_share_main_and_recover_without_a_second_device();
     return failures ? 1 : 0;
 }

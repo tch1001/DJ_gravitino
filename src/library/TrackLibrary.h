@@ -16,20 +16,36 @@ class TrackLibrary : public QAbstractTableModel {
 public:
     explicit TrackLibrary(QObject* parent = nullptr);
     ~TrackLibrary() override;
-    void scanFolder(const QString& dir);     // async; default ~/Music
+    // Reopening the same root appends only new paths, preserving loaded audio,
+    // pending requests and row identity. A different root starts a fresh scan.
+    void scanFolder(const QString& dir);     // async analysis; default ~/Music
     // Add crowd-request files to this session without resetting existing rows,
     // deck references or in-flight work. New files get interactive priority.
     int addAudioFiles(const QStringList& paths, QStringList* errors=nullptr);
     // Promote an unfinished track (or retry an error). At most four workers,
     // with one slot reserved for interactive load requests. GUI thread only.
     bool prioritizeAnalysis(int row);
+    // Starts paused each session. Pause cancels background work at its
+    // next progress checkpoint; explicit LOAD requests continue while paused.
+    bool autoLoadingPaused() const;
+    void setAutoLoadingPaused(bool paused);
+    // Long audio (>10 minutes) stays metadata-only until explicitly requested.
+    // GUI-thread eviction only; externally held tracks (decks/editor/workers)
+    // are skipped, and saved audio/analysis/grid/cue files are never modified.
+    static constexpr double longAudioSeconds = 600.0;
+    struct ClearLongAudioResult {
+        int cleared = 0;
+        int inUse = 0;
+        quint64 bytesFreed = 0;
+    };
+    ClearLongAudioResult clearLongAudioFromRam();
     enum AnalysisRole {
-        AnalysisProgressRole = Qt::UserRole + 100, // fraction 0..1
+        AnalysisProgressRole = Qt::UserRole + 100, // fraction 0..1; invalid if deferred
         AnalysisActiveRole,                       // false while queued/done
         AnalysisErrorRole                        // full diagnostic string
     };
     int  trackCount() const;
-    TrackDataPtr trackAt(int row) const;     // null while still analyzing
+    TrackDataPtr trackAt(int row) const;     // null while analyzing or unloaded
     // Ready track or cached identity, for discovery/queuing only. Playback must
     // use trackAt() and revalidate matching after analysis succeeds.
     TrackDataPtr profileAt(int row) const;
@@ -38,6 +54,13 @@ public:
     std::vector<CatalogTransitionLink> transitionsForTrack(int row) const;
     void rebuildTransitionGraph(const class TransitionStore& transitions);
     SongCatalog* songCatalog();
+
+    // Explicit same-arrangement replacement. Only the replacement grid and
+    // local catalog change; original grids, cues, audio and recipes stay intact.
+    // Caller must stop playback/preview and close editors before applying.
+    bool alignReplacement(const QString& referencePath, const QString& replacementPath,
+                          double referenceSeconds, double replacementSeconds,
+                          const class TransitionStore& transitions, QString* error);
 
     // Real on-disk folders under the scanned root, including empty subfolders.
     // GUI-thread operations; moves refuse active analysis and never edit audio
@@ -66,6 +89,7 @@ public:
 signals:
     void trackReady(int row);
     void scanProgress(int analyzed, int total);
+    void autoLoadingPausedChanged(bool paused);
     // Emitted after the rebuildable song -> transition reverse index changes.
     // Smart library views use this to refresh transition coverage.
     void transitionGraphChanged();
@@ -90,6 +114,9 @@ public:
     // Confirmed binding (including legacy identity fallback), or empty. GUI
     // status caches use this to invalidate only endpoints whose binding changed.
     QString endpointSongBinding(const GvtFile& file, bool outgoing) const;
+    QString preferredAsset(const GvtFile& file, bool outgoing) const;
+    bool setPreferredAssets(const GvtFile& file, const QString& outgoingPath,
+                            const QString& incomingPath, QString* error = nullptr);
     bool matchesEndpoint(const GvtFile& file, bool outgoing,
                          const TrackData& track) const;
     // Transitions matching an ordered (from, to) pair, best match first.

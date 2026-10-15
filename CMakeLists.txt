@@ -46,6 +46,7 @@ add_library(gvtcore STATIC
     src/analysis/BeatGridEditor.cpp
     src/analysis/KeyAnalyzer.cpp
     src/library/TrackLibrary.cpp
+    src/library/AudioAlignment.cpp
     src/library/TrackRecommendation.cpp
     src/library/SongCatalog.cpp
     src/library/History.cpp
@@ -80,6 +81,9 @@ target_link_libraries(gvtcore PUBLIC
 add_library(gvtvideo STATIC src/video/TransitionVideo.cpp src/ui/TransitionVideoDialog.cpp)
 target_link_libraries(gvtvideo PUBLIC gvtcore Qt6::Widgets)
 
+add_library(gvtalignment STATIC src/ui/AudioAlignmentDialog.cpp)
+target_link_libraries(gvtalignment PUBLIC gvtcore Qt6::Widgets)
+
 add_executable(gravitino MACOSX_BUNDLE
     src/app/main.cpp
     src/app/SelfTest.cpp
@@ -99,7 +103,7 @@ add_executable(gravitino MACOSX_BUNDLE
     src/ui/Flx4TutorialWidget.cpp
 )
 set_target_properties(gravitino PROPERTIES MACOSX_BUNDLE FALSE) # plain binary for dev
-target_link_libraries(gravitino PRIVATE gvtvideo gvtqtcompat gvtipc Qt6::Widgets)
+target_link_libraries(gravitino PRIVATE gvtvideo gvtalignment gvtqtcompat gvtipc Qt6::Widgets)
 
 enable_testing()
 add_executable(gravitino-mobile-export mobile/tools/Export.cpp)

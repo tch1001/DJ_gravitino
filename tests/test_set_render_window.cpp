@@ -16,6 +16,8 @@
 #include <QMenu>
 #include <QThread>
 #include <QApplication>
+#include <QAction>
+#include <QClipboard>
 #include <QEventLoop>
 #include <QLabel>
 #include <QLineEdit>
@@ -23,12 +25,16 @@
 #include <QTableWidget>
 #include <QTemporaryDir>
 #include <QTimer>
+#include <QSettings>
 #include <cstdio>
 
 int main(int argc,char** argv)
 {
     qputenv("QT_QPA_PLATFORM","offscreen"); QApplication app(argc,argv); app.setStyleSheet(gvt::appStyleSheet());
     QTemporaryDir dir; int failures=0;
+    app.setOrganizationName("GravitinoSetWindowTests");
+    QSettings::setDefaultFormat(QSettings::IniFormat);
+    QSettings::setPath(QSettings::IniFormat,QSettings::UserScope,dir.path());
 #define CHECK(x) do { if(!(x)) { std::fprintf(stderr,"FAIL %d: %s\n",__LINE__,#x); ++failures; } } while(0)
     auto request=setFixtureRequest(dir.path()); CHECK(request.assets.size()==3);
     const auto previousTransitions=qgetenv("GRAVITINO_TRANSITIONS_DIR");
@@ -93,24 +99,32 @@ int main(int argc,char** argv)
         CHECK(available->item(0,0)->data(Qt::UserRole).toBool());
         drop(true,1,1); CHECK(queue->rowCount()==2); CHECK(exportButton->isEnabled());
     }
-    // Forward Y→* comes first, reverse *→Y follows, then unrelated entries,
-    // regardless of names that would otherwise sort before the forward group.
+    // Selected X→Y ranks Y→*, *→X, X→*, *→Y, then unrelated.
+    // Entries matching more than one group appear only in the earliest group.
     auto reverse=request.transitions[1];
     std::swap(reverse.from,reverse.to); reverse.id="reverse-suggestion"; reverse.name="000 reverse";
     CHECK(!store.save(reverse,&error).isEmpty());
-    auto unrelated=request.transitions[0]; unrelated.to=request.transitions[1].to;
+    auto outgoing=request.transitions[0]; outgoing.to=request.transitions[1].to;
+    outgoing.id="outgoing-suggestion"; outgoing.name="000 outgoing";
+    CHECK(!store.save(outgoing,&error).isEmpty());
+    auto intoX=outgoing; std::swap(intoX.from,intoX.to);
+    intoX.id="into-x-suggestion"; intoX.name="000 into X";
+    CHECK(!store.save(intoX,&error).isEmpty());
+    auto unrelated=outgoing; unrelated.from=unrelated.to;
     unrelated.id="unrelated-suggestion"; unrelated.name="000 unrelated";
     CHECK(!store.save(unrelated,&error).isEmpty());
     window.setRequest(request); queue->selectRow(0); app.processEvents();
-    CHECK(available->rowCount()==4);
+    CHECK(available->rowCount()==6);
     CHECK(available->item(0,0)->data(Qt::UserRole+1).toInt()==0);
     CHECK(available->item(1,0)->data(Qt::UserRole+1).toInt()==1);
-    CHECK(available->item(2,0)->data(Qt::UserRole+1).toInt()==1);
+    CHECK(available->item(2,0)->data(Qt::UserRole+1).toInt()==2);
     CHECK(available->item(3,0)->data(Qt::UserRole+1).toInt()==2);
-    CHECK(available->item(1,0)->text().contains("000 reverse"));
+    CHECK(available->item(4,0)->data(Qt::UserRole+1).toInt()==3);
+    CHECK(available->item(5,0)->data(Qt::UserRole+1).toInt()==4);
+    CHECK(available->item(1,0)->text().contains("000 into X"));
     // Selecting another queue row changes the song used for suggestions.
     queue->selectRow(1); app.processEvents();
-    CHECK(available->item(0,0)->text().contains("000 reverse"));
+    CHECK(available->item(0,0)->text().contains("000 into X"));
     CHECK(available->item(0,0)->data(Qt::UserRole+1).toInt()==0);
     auto* prepare=window.findChild<QPushButton*>("setPrepareMissingStems"); CHECK(prepare && prepare->isHidden());
     auto needsStems=request;
@@ -119,6 +133,93 @@ int main(int argc,char** argv)
     CHECK(queue->item(0,0)->toolTip().contains("Fixture B"));
     CHECK(queue->item(0,0)->background().style()!=Qt::NoBrush);
     window.setRequest(request); CHECK(prepare->isHidden());
+    auto* repeated=window.findChild<QLabel*>("setRepeatedSongs");
+    auto* cut=window.findChild<QAction*>("setCut");
+    auto* copy=window.findChild<QAction*>("setCopy");
+    auto* paste=window.findChild<QAction*>("setPaste");
+    CHECK(repeated && cut && copy && paste);
+    const auto select=[&](QList<int> rows) {
+        queue->clearSelection();
+        for(int row:rows) queue->selectionModel()->select(queue->model()->index(row,0),QItemSelectionModel::Select|QItemSelectionModel::Rows);
+        if(!rows.isEmpty()) queue->setCurrentCell(rows.front(),0,QItemSelectionModel::NoUpdate);
+    };
+    CHECK(repeated->isHidden()); // A→B→C has only one play of B.
+    auto titleCollision=request; titleCollision.transitions[1].to.title="Fixture A";
+    window.setRequest(titleCollision); CHECK(repeated->isHidden()); // Different recording identity.
+    auto restart=request; restart.transitions[1].anchorFromBeat=0;
+    window.setRequest(restart); CHECK(repeated->text().contains("Fixture B (2 plays"));
+    auto aliasRepeat=request;
+    const gvt::TransitionFingerprint alias{"gravitino-structure-2","gvsf2:newer-fixture-b",{}};
+    aliasRepeat.transitions[1].from.fingerprints.push_back(alias);
+    auto returnToB=reverse; returnToB.to.fingerprint.clear(); returnToB.to.fingerprints={alias};
+    aliasRepeat.transitions.push_back(returnToB);
+    window.setRequest(aliasRepeat); CHECK(repeated->text().contains("Fixture B (2 plays"));
+    auto cycle=request; cycle.transitions.push_back(intoX); // A→B→C→A
+    window.setRequest(cycle); CHECK(!repeated->isHidden());
+    CHECK(repeated->text().contains("Fixture A (2 plays"));
+    CHECK(!repeated->text().contains("Fixture B"));
+    CHECK(queue->item(0,0)->foreground().color()==QColor("#ff7078"));
+    select({0,2}); copy->trigger(); CHECK(paste->isEnabled());
+    const auto clipboardText=QApplication::clipboard()->text();
+    select({1}); paste->trigger();
+    auto pasted=window.snapshot(); CHECK(pasted.transitions.size()==5);
+    CHECK(pasted.transitions[2].id==request.transitions[0].id);
+    CHECK(pasted.transitions[3].id==intoX.id);
+    CHECK(queue->selectionModel()->selectedRows().size()==2);
+    cut->trigger(); CHECK(window.snapshot().transitions.size()==3);
+    CHECK(QApplication::clipboard()->text()==clipboardText);
+    select({0}); paste->trigger();
+    CHECK(window.snapshot().transitions[1].id==request.transitions[0].id);
+    CHECK(window.snapshot().transitions[2].id==intoX.id);
+    // Actual mouse dragging keeps a noncontiguous group in its original order.
+    window.setRequest(cycle); select({0,2});
+    const QPoint groupFrom=queue->visualItemRect(queue->item(2,0)).center();
+    const QPoint groupTo(20,queue->visualItemRect(queue->item(2,0)).bottom()+5);
+    QMouseEvent groupPress(QEvent::MouseButtonPress,groupFrom,queue->viewport()->mapToGlobal(groupFrom),Qt::LeftButton,Qt::LeftButton,Qt::NoModifier);
+    QMouseEvent groupMove(QEvent::MouseMove,groupTo,queue->viewport()->mapToGlobal(groupTo),Qt::NoButton,Qt::LeftButton,Qt::NoModifier);
+    QMouseEvent groupRelease(QEvent::MouseButtonRelease,groupTo,queue->viewport()->mapToGlobal(groupTo),Qt::LeftButton,Qt::NoButton,Qt::NoModifier);
+    QApplication::sendEvent(queue->viewport(),&groupPress); QApplication::sendEvent(queue->viewport(),&groupMove); QApplication::sendEvent(queue->viewport(),&groupRelease);
+    CHECK(window.snapshot().transitions[0].id==request.transitions[1].id);
+    CHECK(window.snapshot().transitions[1].id==request.transitions[0].id);
+    CHECK(window.snapshot().transitions[2].id==intoX.id);
+    CHECK(queue->selectionModel()->selectedRows().size()==2);
+    remove->click(); CHECK(queue->rowCount()==1); CHECK(repeated->isHidden());
+    // Cut every row then paste into an empty queue, with full recipe snapshots.
+    window.setRequest(cycle); select({0,1,2}); cut->trigger(); CHECK(queue->rowCount()==0);
+    paste->trigger(); CHECK(gvt::setRequestJson(window.snapshot())==gvt::setRequestJson(cycle));
+    QApplication::clipboard()->setText("ordinary clipboard text"); CHECK(!paste->isEnabled());
+    // Queue search changes only visibility, preserving real positions, edits
+    // and playback order. Hidden rows must never be cut through stale selection.
+    auto* queueSearch=window.findChild<QLineEdit*>("setQueueSearch");
+    auto* queueCount=window.findChild<QLabel*>("setQueueSearchCount");
+    CHECK(queueSearch && queueCount);
+    auto searchable=cycle;
+    searchable.transitions[0].name="Opening mix";
+    searchable.transitions[1].name="Middle mix";
+    searchable.transitions[2].name="Closing mix";
+    window.setRequest(searchable); select({0,1,2});
+    const auto fullQueue=gvt::setRequestJson(window.snapshot());
+    queueSearch->setText("  CLOSING  ");
+    CHECK(queue->isRowHidden(0) && queue->isRowHidden(1) && !queue->isRowHidden(2));
+    CHECK(queueCount->text()=="1 of 3 transitions");
+    CHECK(queue->selectionModel()->selectedRows().size()==1);
+    CHECK(gvt::setRequestJson(window.snapshot())==fullQueue);
+    copy->trigger(); select({0,1,2}); // Even a stale/programmatic selection excludes hidden entries.
+    cut->trigger();
+    CHECK(window.snapshot().transitions.size()==2);
+    CHECK(window.snapshot().transitions[0].name=="Opening mix" && window.snapshot().transitions[1].name=="Middle mix");
+    CHECK(queueCount->text()=="0 of 2 transitions");
+    paste->trigger(); CHECK(gvt::setRequestJson(window.snapshot())==fullQueue);
+    queueSearch->setText("fixture a"); // Matches both song endpoints, not just transition names.
+    CHECK(!queue->isRowHidden(0) && queue->isRowHidden(1) && !queue->isRowHidden(2));
+    select({2}); drop(false,2,0);
+    CHECK(window.snapshot().transitions[0].name=="Closing mix");
+    CHECK(window.snapshot().transitions[1].name=="Opening mix");
+    CHECK(window.snapshot().transitions[2].name=="Middle mix" && queue->isRowHidden(2));
+    queueSearch->clear();
+    CHECK(!queue->isRowHidden(0) && !queue->isRowHidden(1) && !queue->isRowHidden(2));
+    CHECK(queueCount->isHidden());
+    window.setRequest(request); CHECK(repeated->isHidden());
     qputenv("GRAVITINO_TRANSITIONS_DIR",previousTransitions);
     if(app.arguments().contains("--demo")) {
         const auto path=app.arguments().value(app.arguments().indexOf("--demo")+1);
@@ -129,6 +230,21 @@ int main(int argc,char** argv)
     gvt::ControlBus bus; gvt::AudioEngine engine(&bus);
     gvt::LiveSetSession live(&engine);
     window.enableLiveQueue(&live); app.processEvents();
+    auto* preparationOutput=window.findChild<QComboBox*>("liveQueuePreparationOutput");
+    auto* preparationWarning=window.findChild<QLabel*>("liveQueuePreparationWarning");
+    CHECK(preparationOutput && preparationWarning);
+    const int sharedIndex=preparationOutput->findData("__master__"); CHECK(sharedIndex>=0);
+    preparationOutput->setCurrentIndex(sharedIndex); preparationOutput->activated(sharedIndex);
+    CHECK(engine.preparationSharesMaster()); CHECK(!preparationWarning->isHidden());
+    CHECK(preparationWarning->text().contains("Pause the live queue"));
+    CHECK(QSettings().value("audio/preparationOutput").toString()=="__master__");
+    const auto sharedScreenshot=qEnvironmentVariable("GRAVITINO_SHARED_QA_IMAGE");
+    if(!sharedScreenshot.isEmpty()) { app.processEvents(); CHECK(window.grab().save(sharedScreenshot)); }
+    CHECK(engine.switchPreparationOutput({},&error));
+    CHECK(preparationOutput->currentData().toString().isEmpty()); CHECK(preparationWarning->isHidden());
+    queueSearch->setText("no matching transition"); window.playSelected();
+    CHECK(!live.running());
+    queueSearch->clear();
     CHECK(window.findChild<QPushButton*>("liveQueueStart")->isEnabled());
     CHECK(!window.findChild<QPushButton*>("liveQueueAppend")->isEnabled());
     CHECK(!window.findChild<QPushButton*>("liveQueueLeave")->isEnabled());
@@ -149,12 +265,22 @@ int main(int argc,char** argv)
     QApplication::sendEvent(queue->viewport(),&context); app.processEvents(); CHECK(contextSeen);
     // No headphones required; preparation remains isolated while muted.
     CHECK(live.start(request,&error)); app.processEvents();
+    queueSearch->setText("no matching transition"); window.playSelected();
+    CHECK(live.running() && live.acceptedTransitions()==2); // No-match play cannot stop the current set.
+    queueSearch->clear();
     CHECK(window.findChild<QPushButton*>("liveQueueStart")->isEnabled());
     CHECK(window.findChild<QPushButton*>("liveQueueAppend")->isEnabled());
     CHECK(window.findChild<QPushButton*>("liveQueuePause")->isEnabled());
     CHECK(!window.findChild<QPushButton*>("liveQueueLeave")->isEnabled());
     CHECK(!exportButton->isEnabled());
     CHECK(!window.findChild<QLabel*>("liveQueueStatus")->text().isEmpty());
+    select({0,1}); copy->trigger();
+    const auto protectedClipboard=QApplication::clipboard()->text();
+    const auto protectedQueue=gvt::setRequestJson(window.snapshot());
+    cut->trigger(); remove->click(); // Rejected update must roll back queue and clipboard together.
+    CHECK(gvt::setRequestJson(window.snapshot())==protectedQueue);
+    CHECK(QApplication::clipboard()->text()==protectedClipboard);
+    select({1});
     drop(false,1,0); CHECK(queue->item(1,0)->text()==first);
     CHECK(live.acceptedTransitions()==2);
     const auto screenshot=qEnvironmentVariable("GRAVITINO_SET_QA_IMAGE");
@@ -177,6 +303,11 @@ int main(int argc,char** argv)
         CHECK(ready());
     };
     pumpUntil([&] { return live.currentRow()==1 && live.liveEngine()->deck(live.currentDeck()).positionSec()>4.2; });
+    select({0,1}); CHECK(!cut->isEnabled());
+    const auto lockedQueue=gvt::setRequestJson(window.snapshot());
+    cut->trigger(); remove->click();
+    CHECK(gvt::setRequestJson(window.snapshot())==lockedQueue);
+    CHECK(QApplication::clipboard()->text()==protectedClipboard);
     CHECK(!gvt::planTransitionSet(request).restartBefore[1]);
     CHECK(!live.fadesBefore(1));
     const auto beforeFade=queue->viewport()->grab().toImage();

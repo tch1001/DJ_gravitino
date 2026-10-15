@@ -125,7 +125,7 @@ private:
     TrackDataPtr incoming_;
     std::array<std::map<int, QImage>, 2> waveformTiles_;
     double pixelsPerBeat_ = 28.0;
-    double snapBeats_ = 0.25;
+    double snapBeats_ = 0.0;
     double playheadBeat_ = 0.0;
     int selectedEvent_ = -1;
     int dragEvent_ = -1;
@@ -217,6 +217,9 @@ private:
     void setEndpoint(bool outgoing);
     void addCue();
     void addLoop();
+    void showLoopDialog(Role role, double when);
+    void rebuildLoopSequence();
+    void changeLoopLength(ControlId control);
     void deletePerformanceDefinition();
     void applyPerformanceDefinition();
     void applyInitialCell(int row, int column);
@@ -299,6 +302,11 @@ private:
     QCheckBox* autoApplyEventCheck_ = nullptr;
     QPushButton* deleteEventButton_ = nullptr;
     QTableWidget* performanceTable_ = nullptr;
+    QTableWidget* loopSequenceTable_ = nullptr;
+    QComboBox* loopSequenceRole_ = nullptr;
+    QDoubleSpinBox* loopSequenceBeat_ = nullptr;
+    QLabel* loopSequenceHelp_ = nullptr;
+    int loopsTabIndex_ = -1;
     QLineEdit* definitionStart_ = nullptr;
     QLineEdit* definitionEnd_ = nullptr;
     QLabel* definitionLength_ = nullptr;

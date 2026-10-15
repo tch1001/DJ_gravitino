@@ -5,10 +5,14 @@
 #include "TransitionStatusCache.h"
 #include "MobileShareDialog.h"
 #include "TransitionVideoDialog.h"
+#include "AudioAlignmentDialog.h"
 #include "../library/TrackRecommendation.h"
 
 #include <QAbstractTableModel>
 #include <QCheckBox>
+#include <QComboBox>
+#include <QDialog>
+#include <QDialogButtonBox>
 #include <QDesktopServices>
 #include <QDir>
 #include <QElapsedTimer>
@@ -442,6 +446,7 @@ public:
                                 store_->all()[edge], side == 0);
                             if (bindings_[edge][side] == binding) continue;
                             bindings_[edge][side] = binding;
+                            ++bindingRevision_;
                             matches_.invalidateEndpoint(edge, side);
                         }
                     }
@@ -459,6 +464,8 @@ public:
     {
         return parent.isValid() ? 0 : ColCount;
     }
+
+    quint64 bindingRevision() const { return bindingRevision_; }
 
     QVariant data(const QModelIndex& idx, int role) const override
     {
@@ -479,8 +486,7 @@ public:
             for (int deck = 0; deck < kNumDecks; ++deck) {
                 if (!engine_->deck(deck).playing.load()) continue;
                 const TrackDataPtr track = engine_->deck(deck).track();
-                if (track && isReliableTrackMatch(
-                                 matchTrack(file.from, *track))) {
+                if (track && store_->matchesEndpoint(file, true, *track)) {
                     return true;
                 }
             }
@@ -508,8 +514,8 @@ public:
                                    ? file.to.title
                                    : QStringLiteral("%1 — %2")
                                          .arg(file.to.artist, file.to.title);
-            return QObject::tr("%1 → %2\nTransition: %3")
-                .arg(from, to, file.name);
+            return QObject::tr("%1\n%2 → %3")
+                .arg(file.name, from, to);
         }
         // Keep table sorting natural: BPM, length and cue counts sort as
         // numbers, while the descriptive columns remain case-insensitive
@@ -580,6 +586,7 @@ private:
 
     void resetMatches()
     {
+        ++bindingRevision_;
         matches_.reset(rowCount(), library_->trackCount());
         statuses_.assign(rowCount(), tr("Checking songs…"));
         bindings_.resize(rowCount());
@@ -642,6 +649,7 @@ private:
     detail::TransitionStatusCache matches_;
     std::vector<QString> statuses_;
     std::vector<std::array<QString, 2>> bindings_;
+    quint64 bindingRevision_ = 0;
     QTimer matchTimer_, statusTimer_;
 };
 
@@ -657,6 +665,8 @@ public:
 
     void refreshPlayingPriority()
     {
+        const auto revision = sourceModel()
+            ? static_cast<const TransitionEdgeModel*>(sourceModel())->bindingRevision() : 0;
         std::array<QString, kNumDecks> current;
         if (engine_) {
             for (int deck = 0; deck < kNumDecks; ++deck) {
@@ -664,12 +674,12 @@ public:
                 const TrackDataPtr track = engine_->deck(deck).track();
                 if (!track) continue;
                 current[static_cast<std::size_t>(deck)] =
-                    !track->fingerprint.isEmpty()
-                        ? track->fingerprint : track->filePath;
+                    track->filePath + '\n' + track->fingerprint + '\n' + track->songId;
             }
         }
-        if (current == playingTrackKeys_)
+        if (revision == bindingRevision_ && current == playingTrackKeys_)
             return;
+        bindingRevision_ = revision;
         playingTrackKeys_ = std::move(current);
         invalidate();
         sort(sortColumn(), sortOrder());
@@ -720,6 +730,7 @@ protected:
 private:
     AudioEngine* engine_ = nullptr;
     std::array<QString, kNumDecks> playingTrackKeys_ {};
+    quint64 bindingRevision_ = 0;
     bool showLegacy_ = true;
     bool showPortable_ = true;
 };
@@ -815,6 +826,38 @@ LibraryWidget::LibraryWidget(TrackLibrary* library, AudioEngine* engine,
     topRow->addWidget(loadABtn_);
     topRow->addWidget(loadBBtn_);
     root->addLayout(topRow);
+
+    auto* memoryRow=new QHBoxLayout;
+    auto* pauseLoading=new FitPushButton;
+    pauseLoading->setObjectName("libraryPauseAutoLoading");
+    pauseLoading->setCheckable(true);
+    pauseLoading->setToolTip(tr("Auto loading starts paused every time Gravitino opens. Resume loads songs in the background for this session. Load A / B still works while paused."));
+    const auto updatePauseLoading=[pauseLoading](bool paused) {
+        pauseLoading->setChecked(paused);
+        pauseLoading->setText(paused ? tr("Resume auto loading") : tr("Pause auto loading"));
+    };
+    updatePauseLoading(library_->autoLoadingPaused());
+    connect(pauseLoading,&QPushButton::clicked,library_,&TrackLibrary::setAutoLoadingPaused);
+    connect(library_,&TrackLibrary::autoLoadingPausedChanged,this,updatePauseLoading);
+    memoryRow->addWidget(pauseLoading);
+    auto* clearLong=new FitPushButton(tr("Clear long audio from RAM"));
+    clearLong->setObjectName("libraryClearLongAudio");
+    clearLong->setToolTip(tr("Release unused recordings longer than 10 minutes. Audio in use stays loaded. Files, beat grids, cues and loops stay saved."));
+    memoryRow->addWidget(clearLong);
+    auto* memoryStatus=new QLabel(tr("Audio over 10 min loads on demand."));
+    memoryStatus->setObjectName("libraryMemoryStatus"); memoryStatus->setWordWrap(true);
+    memoryStatus->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred);
+    memoryRow->addWidget(memoryStatus,1); root->addLayout(memoryRow);
+    connect(clearLong,&QPushButton::clicked,this,[this,memoryStatus] {
+        const auto result=library_->clearLongAudioFromRam();
+        const auto amount=result.bytesFreed>=quint64(1024)*1024*1024
+            ? tr("%1 GB").arg(double(result.bytesFreed)/(1024*1024*1024),0,'f',2)
+            : tr("%1 MB").arg(double(result.bytesFreed)/(1024*1024),0,'f',1);
+        const auto message=tr("Freed %1 · %2 long recordings cleared · %3 in use kept")
+            .arg(amount).arg(result.cleared).arg(result.inUse);
+        memoryStatus->setText(message); emit statusMessage(message,7000);
+        updateLoadButtons();
+    });
 
     proxy_ = new CrateFilterProxy(library_, engine_, this);
     proxy_->setSourceModel(library_);
@@ -950,6 +993,8 @@ LibraryWidget::LibraryWidget(TrackLibrary* library, AudioEngine* engine,
     transitionTable_->setContextMenuPolicy(Qt::CustomContextMenu);
     transitionTable_->verticalHeader()->setVisible(false);
     transitionTable_->horizontalHeader()->setStretchLastSection(false);
+    transitionTable_->horizontalHeader()->moveSection(TransitionEdgeModel::ColName, 0);
+    transitionTable_->setTextElideMode(Qt::ElideMiddle);
     transitionTable_->setColumnWidth(TransitionEdgeModel::ColStatus, 240);
     transitionTable_->horizontalHeader()->setSectionResizeMode(
         TransitionEdgeModel::ColFrom, QHeaderView::Stretch);
@@ -1073,12 +1118,15 @@ LibraryWidget::LibraryWidget(TrackLibrary* library, AudioEngine* engine,
             &LibraryWidget::rebuildCrates);
     connect(library_, &TrackLibrary::transitionGraphChanged, this, [this] {
         proxy_->refreshTransitionCoverage();
+        // A newly confirmed alternate must be suggested even if the currently
+        // playing file did not change while the alignment dialog was open.
+        transitionProxy_->refreshPlayingPriority();
         rebuildCrates();
     });
     connect(library_, &TrackLibrary::scanProgress, this,
             [this](int analyzed, int total) {
                 emit statusMessage(
-                    tr("Analyzing library… %1 / %2").arg(analyzed).arg(total),
+                    tr("Library checked: %1 / %2").arg(analyzed).arg(total),
                     2000);
             });
 
@@ -1327,9 +1375,54 @@ void LibraryWidget::showTrackContextMenu(const QPoint& pos)
     QMenu menu(this);
     auto* move = menu.addAction(tr("Move %1 song(s) to folder…").arg(table_->selectionModel()->selectedRows().size()));
     auto* reveal = menu.addAction(tr("Open containing folder"));
+    auto* align = menu.addAction(tr("Align replacement audio…"));
+    align->setEnabled(transitionEditingEnabled_);
     auto* chosen = menu.exec(table_->viewport()->mapToGlobal(pos));
     if (chosen == move) moveSelectedTracks();
     else if (chosen == reveal) QDesktopServices::openUrl(QUrl::fromLocalFile(QFileInfo(path).absolutePath()));
+    else if (chosen == align) alignReplacementAudio(path);
+}
+
+QString LibraryWidget::alignmentGuardReason() const
+{
+    if (engine_->exclusivePreviewActive() || engine_->liveProgramActive())
+        return tr("Stop previews and leave Live Queue mode before aligning audio.");
+    for (int deck = 0; deck < kNumDecks; ++deck)
+        if (engine_->deck(deck).playing.load() || engine_->deck(deck).previewActive())
+            return tr("Pause both decks before aligning audio.");
+    if (!transitionEditingEnabled_) return tr("Finish or abort the active transition before aligning audio.");
+    return fileOperationGuard_ ? fileOperationGuard_().replace("moving files", "aligning audio") : QString();
+}
+
+void LibraryWidget::alignReplacementAudio(const QString& path, std::optional<double> transitionBeat)
+{
+    const auto reason = alignmentGuardReason();
+    if (!reason.isEmpty()) { QMessageBox::information(this, tr("Audio is in use"), reason); return; }
+    AudioAlignmentDialog dialog(library_,engine_,transitions_,path,transitionBeat,
+        [this]{ return alignmentGuardReason(); },this);
+    if (dialog.exec() == QDialog::Accepted)
+        emit statusMessage(tr("Replacement aligned — select the new audio asset when loading the transition. Originals and transition files were not changed."),10000);
+}
+
+void LibraryWidget::alignTransitionEndpoint(const GvtFile& file, bool outgoing)
+{
+    if (file.sourceFormat != TransitionSourceFormat::PortableYaml) return;
+    QStringList candidates;
+    for (int row = 0; row < library_->trackCount(); ++row) {
+        const auto track = library_->profileAt(row);
+        if (track && transitions_->matchesEndpoint(file,outgoing,*track)) candidates << library_->pathAt(row);
+    }
+    if (candidates.isEmpty()) {
+        QMessageBox::information(this,tr("Original audio needed"),tr("Load/analyze the original song for this transition first, then align its replacement.")); return;
+    }
+    QString path = candidates.first();
+    if (candidates.size() > 1) {
+        bool ok = false;
+        path = QInputDialog::getItem(this,tr("Choose the reference recording"),
+            tr("Which file currently plays this transition correctly?"),candidates,0,false,&ok);
+        if (!ok) return;
+    }
+    alignReplacementAudio(path,outgoing?file.anchorFromBeat:file.anchorToBeat);
 }
 
 void LibraryWidget::showFolderContextMenu(const QPoint& pos)
@@ -1480,7 +1573,7 @@ int LibraryWidget::trackRowFor(const GvtFile& transition,
     std::vector<int> metadataCandidates;
     for (int row = 0; row < library_->trackCount(); ++row) {
         const TrackDataPtr track = library_->profileAt(row);
-        if (!track) continue;
+        if (!track || !QFileInfo(track->filePath).isReadable()) continue;
         const MatchQuality quality = matchTrack(ref, *track);
         if (transitions_->matchesEndpoint(transition, outgoing, *track))
             candidates.push_back({row, quality});
@@ -1517,6 +1610,12 @@ int LibraryWidget::trackRowFor(const GvtFile& transition,
         return row;
     }
     if (candidates.empty()) return -1;
+    const QString preferred = transitions_->preferredAsset(transition, outgoing);
+    for (const auto& [row, quality] : candidates) {
+        Q_UNUSED(quality);
+        if (!preferred.isEmpty() && library_->pathAt(row) == preferred && QFileInfo(preferred).isReadable())
+            return row;
+    }
     std::stable_sort(candidates.begin(), candidates.end(),
                      [](const auto& left, const auto& right) {
                          return left.second > right.second;
@@ -1703,13 +1802,23 @@ void LibraryWidget::showTransitionContextMenu(const QPoint& pos)
     QAction* rename = menu.addAction(tr("Rename transition…"));
     QAction* phone = menu.addAction(tr("Send to phone · QR…"));
     QAction* video = menu.addAction(tr("Export portrait video…"));
+    QAction* defaults = menu.addAction(tr("Default audio…"));
+    auto* alignment = menu.addMenu(tr("Align replacement audio…"));
+    auto* alignOutgoing = alignment->addAction(tr("Outgoing song…"));
+    auto* alignIncoming = alignment->addAction(tr("Incoming song…"));
+    alignment->setEnabled(transitionEditingEnabled_ && file.sourceFormat == TransitionSourceFormat::PortableYaml);
+    alignment->setToolTip(tr("Use a portable .transition copy to align a new encode. Legacy .gvt coordinates stay tied to the original audio."));
     menu.addSeparator();
     QAction* remove = menu.addAction(tr("Delete transition…"));
     for (QAction* action : {edit, rename, remove})
         action->setEnabled(transitionEditingEnabled_);
 
     QAction* chosen = menu.exec(transitionTable_->viewport()->mapToGlobal(pos));
-    if (chosen == edit) {
+    if (chosen == defaults) {
+        chooseDefaultAudio(file);
+    } else if (chosen == alignOutgoing || chosen == alignIncoming) {
+        alignTransitionEndpoint(file, chosen == alignOutgoing);
+    } else if (chosen == edit) {
         emit transitionEditRequested(file.filePath);
     } else if (chosen == rename) {
         renameSelectedTransition();
@@ -1729,6 +1838,82 @@ void LibraryWidget::showTransitionContextMenu(const QPoint& pos)
             return;
         }
         showMobileShare(file,{a,b},engine_,this);
+    }
+}
+
+void LibraryWidget::chooseDefaultAudio(const GvtFile& file)
+{
+    QDialog dialog(this);
+    dialog.setObjectName("transitionDefaultAudioDialog");
+    dialog.setWindowTitle(tr("Default audio — %1").arg(file.name));
+    dialog.resize(660, 280);
+    auto* layout = new QVBoxLayout(&dialog);
+    auto* help = new QLabel(tr("Choose the default file for each end of this transition. "
+        "These preferences stay on this computer; transition files, grids and cues are unchanged. "
+        "A compatible outgoing song that is already playing is always kept."), &dialog);
+    help->setWordWrap(true);
+    layout->addWidget(help);
+    QComboBox* choices[2];
+    for (int side = 0; side < 2; ++side) {
+        const bool outgoing = side == 0;
+        layout->addWidget(new QLabel(outgoing ? tr("Outgoing song") : tr("Incoming song"), &dialog));
+        auto* combo = new QComboBox(&dialog);
+        choices[side] = combo;
+        combo->setObjectName(outgoing ? "defaultOutgoingAudio" : "defaultIncomingAudio");
+        combo->setMinimumContentsLength(30);
+        combo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+        combo->addItem(tr("Ask when multiple compatible files are available"), QString());
+        for (int row = 0; row < library_->trackCount(); ++row) {
+            const auto track = library_->profileAt(row);
+            if (!track || !transitions_->matchesEndpoint(file, outgoing, *track) ||
+                !QFileInfo(track->filePath).isReadable()) continue;
+            // Include the directory: different encodes often have identical names.
+            combo->addItem(QDir::home().relativeFilePath(track->filePath), track->filePath);
+            combo->setItemData(combo->count() - 1, track->filePath, Qt::ToolTipRole);
+        }
+        const auto preferred = transitions_->preferredAsset(file, outgoing);
+        if (!preferred.isEmpty() && combo->findData(preferred) < 0) {
+            combo->addItem(tr("Unavailable / no longer compatible: %1").arg(preferred), preferred);
+            combo->setItemData(combo->count() - 1, true, Qt::UserRole + 1);
+        }
+        combo->setCurrentIndex(std::max(0, combo->findData(preferred)));
+        layout->addWidget(combo);
+    }
+    auto* status = new QLabel(&dialog);
+    status->setWordWrap(true);
+    layout->addWidget(status);
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel, &dialog);
+    buttons->button(QDialogButtonBox::Save)->setObjectName("saveDefaultAudio");
+    layout->addWidget(buttons);
+    const auto refresh = [=] {
+        const bool unavailable = choices[0]->currentData(Qt::UserRole + 1).toBool() ||
+                                 choices[1]->currentData(Qt::UserRole + 1).toBool();
+        buttons->button(QDialogButtonBox::Save)->setEnabled(!unavailable);
+        status->setText(unavailable ? tr("Choose an available file, or select Ask to clear the unavailable default.") : QString());
+        for (auto* combo : choices) combo->setToolTip(combo->currentData().toString());
+    };
+    for (auto* combo : choices) connect(combo, &QComboBox::currentIndexChanged, &dialog, refresh);
+    refresh();
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, [&] {
+        QString error;
+        if (!transitions_->setPreferredAssets(file, choices[0]->currentData().toString(),
+                                             choices[1]->currentData().toString(), &error)) {
+            status->setText(error);
+            return;
+        }
+        dialog.accept();
+        emit statusMessage(tr("Default audio saved locally for “%1”").arg(file.name), 5000);
+    });
+    dialog.exec();
+}
+
+void LibraryWidget::chooseSelectedDefaultAudio()
+{
+    const int row = selectedTransitionSourceRow();
+    if (row >= 0) {
+        const auto file = transitions_->all()[static_cast<size_t>(row)];
+        chooseDefaultAudio(file);
     }
 }
 

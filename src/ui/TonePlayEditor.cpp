@@ -17,6 +17,7 @@
 #include <QMimeData>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QPainterPath>
 #include <QPushButton>
 #include <QScrollBar>
 #include <QSlider>
@@ -382,7 +383,14 @@ class TonePianoRoll final : public QAbstractScrollArea {
                 const QPointF landing(end.left(), end.center().y());
                 const QPointF departure(start.left(), r.center().y());
                 p.drawLine(QPointF(r.left(), r.center().y()), departure);
-                p.drawLine(departure, landing);
+                QPainterPath path(departure);
+                for (int i = 1; i <= 64; ++i) {
+                    const double t = i / 64.0;
+                    const double eased = h.pitchGlide->smooth ? t * t * (3 - 2 * t) : t;
+                    path.lineTo(departure.x() + (landing.x() - departure.x()) * t,
+                                departure.y() + (landing.y() - departure.y()) * eased);
+                }
+                p.drawPath(path);
                 p.drawLine(landing, QPointF(r.right(), landing.y()));
             }
         }
@@ -940,10 +948,20 @@ TonePlayEditor::TonePlayEditor(TransitionEditorDocument *doc, QWidget *parent)
     holdLayout->addWidget(glideEnabled_, 4, 0, 1, 2);
     field(4, 2, tr("To note"), glidePitch_);
     field(4, 4, tr("Over beats"), glideDuration_);
-    auto *glideHint = new QLabel(tr("Then holds the target note"));
-    glideHint->setWordWrap(true);
+    glideCurve_ = new QComboBox;
+    glideCurve_->setObjectName("toneHoldGlideCurve");
+    glideCurve_->addItem(tr("Linear"), false);
+    glideCurve_->addItem(tr("Smooth"), true);
+    glideCurve_->setToolTip(tr("Smooth eases into and out of the slide. Both modes change pitch continuously without discrete notes."));
+    glideHold_ = spin("toneHoldGlideHold", 0, 256, 6);
+    glideHold_->setToolTip(tr("Beats to stay on the target pitch after the slide. Updates the total Length; the fade-out is included."));
     field(5, 0, tr("Wait before"), glideDelay_);
-    holdLayout->addWidget(glideHint, 5, 2, 1, 4);
+    field(5, 2, tr("Curve"), glideCurve_);
+    field(5, 4, tr("Hold target"), glideHold_);
+    glideSummary_ = new QLabel;
+    glideSummary_->setObjectName("toneHoldGlideSummary");
+    glideSummary_->setWordWrap(true);
+    holdLayout->addWidget(glideSummary_, 8, 0, 1, 6);
     glideEnabled_->setToolTip(tr("Smoothly moves from Start note to To note, without retriggering the vowel. Short-note pitches stay unchanged."));
     glideDuration_->setToolTip(tr("Time spent moving between pitches, after Wait before. Pitch stays at the target afterward; place the first short note later to leave a pause after the glide."));
     glideDelay_->setToolTip(tr("Beats to keep the starting pitch before the glide begins. The vowel and its phase remain continuous."));
@@ -956,6 +974,31 @@ TonePlayEditor::TonePlayEditor(TransitionEditorDocument *doc, QWidget *parent)
     }
     crossfade_->setToolTip(tr("Smooth the loop join. Clamped to half the vowel region when needed. Not the mixer crossfader."));
     layout->addWidget(holdGroup);
+    auto *filterGroup = new QGroupBox(tr("TONE FILTER · notes, hold and effect tails"));
+    auto *filterLayout = new QGridLayout(filterGroup);
+    filterEnabled_ = new QCheckBox(tr("Filter sweep"));
+    filterEnabled_->setObjectName("toneFilterEnabled");
+    filterMode_ = new QComboBox;
+    filterMode_->setObjectName("toneFilterMode");
+    filterMode_->addItem(tr("High-pass"), true); filterMode_->addItem(tr("Low-pass"), false);
+    filterBeat_ = spin("toneFilterBeat", 0, 16384, 6);
+    filterDuration_ = spin("toneFilterDuration", 1.0 / 64, 256, 6);
+    filterFrom_ = spin("toneFilterFromHz", 20, 20000, 1);
+    filterTo_ = spin("toneFilterToHz", 20, 20000, 1);
+    filterLayout->addWidget(filterEnabled_, 0, 0, 1, 2);
+    filterLayout->addWidget(filterMode_, 0, 2, 1, 2);
+    const auto filterField = [&](int row, int col, const QString &name, QWidget *control) {
+        filterLayout->addWidget(new QLabel(name), row, col);
+        filterLayout->addWidget(control, row, col + 1);
+    };
+    filterField(1, 0, tr("At beat"), filterBeat_);
+    filterField(1, 2, tr("Over beats"), filterDuration_);
+    filterField(2, 0, tr("From Hz"), filterFrom_);
+    filterField(2, 2, tr("To Hz"), filterTo_);
+    auto *filterHint = new QLabel(tr("Clear before At beat; sweeps smoothly, then holds the final cutoff. Applies only to tone play. Preview hold hears the full glide and filter."));
+    filterHint->setWordWrap(true); filterLayout->addWidget(filterHint, 3, 0, 1, 4);
+    filterBeat_->setToolTip(tr("Start on the transition timeline, not relative to the held note."));
+    layout->addWidget(filterGroup);
     auto *noteTools = new QHBoxLayout;
     noteTools->addWidget(new QLabel(tr("NOTES · transition beats")));
     snap_ = new QComboBox;
@@ -1112,6 +1155,20 @@ TonePlayEditor::TonePlayEditor(TransitionEditorDocument *doc, QWidget *parent)
     };
     for (auto *s : {echo_, reverb_, echoBeats_, tailBeats_, holdDucking_})
         connect(s, &QDoubleSpinBox::editingFinished, this, effectSettings);
+    const auto filterSettings = [this] {
+        if (refreshing_ || !document_->file().tonePlay) return;
+        auto p = *document_->file().tonePlay;
+        if (!p.filter) p.filter = TonePlayFilter{};
+        auto &f = *p.filter;
+        f.enabled = filterEnabled_->isChecked(); f.highPass = filterMode_->currentData().toBool();
+        f.beat = filterBeat_->value(); f.duration = filterDuration_->value();
+        f.fromHz = filterFrom_->value(); f.toHz = filterTo_->value();
+        commit(p, tr("Edit tone filter sweep"));
+    };
+    connect(filterEnabled_, &QCheckBox::toggled, this, filterSettings);
+    connect(filterMode_, &QComboBox::currentIndexChanged, this, filterSettings);
+    for (auto *s : {filterBeat_, filterDuration_, filterFrom_, filterTo_})
+        connect(s, &QDoubleSpinBox::editingFinished, this, filterSettings);
     connect(sustainEnabled_, &QCheckBox::toggled, this, [this](bool on) {
         if (refreshing_) return;
         auto p = document_->file().tonePlay.value_or(TonePlayPattern{});
@@ -1144,6 +1201,7 @@ TonePlayEditor::TonePlayEditor(TransitionEditorDocument *doc, QWidget *parent)
             h.pitchGlide->toPitch = glidePitch_->currentData().toInt();
             h.pitchGlide->duration = glideDuration_->value();
             h.pitchGlide->delay = glideDelay_->value();
+            h.pitchGlide->smooth = glideCurve_->currentData().toBool();
         } else h.pitchGlide.reset();
         commit(p, tr("Edit background hold"));
     };
@@ -1154,6 +1212,15 @@ TonePlayEditor::TonePlayEditor(TransitionEditorDocument *doc, QWidget *parent)
     connect(glidePitch_, &QComboBox::currentIndexChanged, this, holdSettings);
     connect(glideDuration_, &QDoubleSpinBox::editingFinished, this, holdSettings);
     connect(glideDelay_, &QDoubleSpinBox::editingFinished, this, holdSettings);
+    connect(glideCurve_, &QComboBox::currentIndexChanged, this, holdSettings);
+    connect(glideHold_, &QDoubleSpinBox::editingFinished, this, [this] {
+        if (refreshing_ || !document_->file().tonePlay || !document_->file().tonePlay->sustain ||
+            !document_->file().tonePlay->sustain->pitchGlide) return;
+        auto p = *document_->file().tonePlay;
+        const auto &g = *p.sustain->pitchGlide;
+        p.sustain->duration = g.delay + g.duration + glideHold_->value();
+        commit(p, tr("Change time held at glide target"));
+    });
     connect(continueVocal_, &QCheckBox::toggled, this, holdSettings);
     connect(continueBeat_, &QDoubleSpinBox::editingFinished, this, holdSettings);
     const auto noteEdit = [this] {
@@ -1198,6 +1265,11 @@ bool TonePlayEditor::commit(TonePlayPattern p, const QString &description) {
             f.requirements = {"timeline.v1", "temporary-cues.v1"};
         if (!f.requirements.contains("tone-play.v1"))
             f.requirements.append("tone-play.v1");
+        if (p.filter && !f.requirements.contains("tone-play-filter.v1"))
+            f.requirements.append("tone-play-filter.v1");
+        if (p.sustain && p.sustain->pitchGlide && p.sustain->pitchGlide->smooth &&
+            !f.requirements.contains("tone-play-glide-curve.v1"))
+            f.requirements.append("tone-play-glide-curve.v1");
         if (p.vocalsOnly && !f.requirements.contains("tone-play-stem-source.v1"))
             f.requirements.append("tone-play-stem-source.v1");
         if (p.sustain && !f.requirements.contains("tone-play-sustain.v1"))
@@ -1267,6 +1339,14 @@ void TonePlayEditor::refresh() {
     holdDucking_->setValue(fx.sustainDucking);
     for (QWidget *w : {echo_, reverb_, echoBeats_, tailBeats_, holdDucking_})
         w->setEnabled(enabled_->isChecked() && effectsEnabled_->isChecked());
+    const auto filter = p.filter.value_or(TonePlayFilter{});
+    filterEnabled_->setChecked(p.filter && filter.enabled);
+    filterEnabled_->setEnabled(enabled_->isChecked());
+    filterMode_->setCurrentIndex(filterMode_->findData(filter.highPass));
+    filterBeat_->setValue(filter.beat); filterDuration_->setValue(filter.duration);
+    filterFrom_->setValue(filter.fromHz); filterTo_->setValue(filter.toHz);
+    for (QWidget *w : std::initializer_list<QWidget *>{filterMode_, filterBeat_, filterDuration_, filterFrom_, filterTo_})
+        w->setEnabled(enabled_->isChecked() && filterEnabled_->isChecked());
     const auto h = p.sustain.value_or(TonePlaySustain{});
     sustainEnabled_->setChecked(p.sustain && h.enabled);
     sustainEnabled_->setEnabled(p.enabled && document_->file().tonePlay.has_value());
@@ -1279,6 +1359,14 @@ void TonePlayEditor::refresh() {
     glidePitch_->setCurrentIndex(glidePitch_->findData(glide.toPitch));
     glideDuration_->setValue(glide.duration);
     glideDelay_->setValue(glide.delay);
+    glideCurve_->setCurrentIndex(glideCurve_->findData(glide.smooth));
+    glideHold_->setMaximum(std::max(0.0, 256 - glide.delay - glide.duration));
+    glideHold_->setValue(std::max(0.0, h.duration - glide.delay - glide.duration));
+    glideSummary_->setText(h.pitchGlide && h.enabled ?
+        tr("%1 → %2 · wait %3 beats · slide %4 beats · hold %5 beats")
+            .arg(tonePlayPitchName(h.pitch), tonePlayPitchName(glide.toPitch))
+            .arg(glide.delay, 0, 'g', 5).arg(glide.duration, 0, 'g', 5)
+            .arg(std::max(0.0, h.duration - glide.delay - glide.duration), 0, 'g', 5) : QString());
     continueVocal_->setChecked(h.continueVocalFromBeat.has_value());
     continueBeat_->setValue(h.continueVocalFromBeat.value_or(p.sourceStartBeat));
     const bool holdOn = enabled_->isChecked() && sustainEnabled_->isChecked();
@@ -1293,6 +1381,8 @@ void TonePlayEditor::refresh() {
     glidePitch_->setEnabled(holdOn && glideEnabled_->isChecked());
     glideDuration_->setEnabled(holdOn && glideEnabled_->isChecked());
     glideDelay_->setEnabled(holdOn && glideEnabled_->isChecked());
+    glideCurve_->setEnabled(holdOn && glideEnabled_->isChecked());
+    glideHold_->setEnabled(holdOn && glideEnabled_->isChecked());
     sample_->pattern = p;
     sample_->update();
     const double length = p.sourceEndBeat - p.sourceStartBeat;

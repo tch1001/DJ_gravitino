@@ -12,6 +12,12 @@
 #include "SetRenderWindow.h"
 #include "../transitions/LiveSetSession.h"
 #include <QCloseEvent>
+#include <QApplication>
+#include <QAbstractSpinBox>
+#include <QKeyEvent>
+#include <QLineEdit>
+#include <QPlainTextEdit>
+#include <QTextEdit>
 #include <QComboBox>
 #include <QStackedWidget>
 #include <QScrollArea>
@@ -43,6 +49,47 @@
 #include "AppControl.h"
 
 namespace gvt {
+
+bool MainWindow::eventFilter(QObject* watched, QEvent* event)
+{
+    auto* widget = qobject_cast<QWidget*>(watched);
+    if (event->type() != QEvent::KeyPress || !widget || widget->window() != this ||
+        QApplication::activeModalWidget() || QApplication::activePopupWidget())
+        return QMainWindow::eventFilter(watched,event);
+    auto* key = static_cast<QKeyEvent*>(event);
+    if (key->modifiers() != Qt::NoModifier) return false;
+    int deck = -1;
+    double jump = 0;
+    switch (key->key()) {
+    case Qt::Key_S: deck=0; break;
+    case Qt::Key_K: deck=1; break;
+    case Qt::Key_A: deck=0; jump=-8; break;
+    case Qt::Key_D: deck=0; jump=8; break;
+    case Qt::Key_J: deck=1; jump=-8; break;
+    case Qt::Key_L: deck=1; jump=8; break;
+    default: return false;
+    }
+    const auto editing = [](QWidget* focus) {
+        for (auto* w=focus; w; w=w->parentWidget())
+            if (qobject_cast<QLineEdit*>(w) || qobject_cast<QAbstractSpinBox*>(w) ||
+                qobject_cast<QTextEdit*>(w) || qobject_cast<QPlainTextEdit*>(w) ||
+                qobject_cast<QComboBox*>(w)) return true;
+        return false;
+    };
+    if (editing(widget) || editing(QApplication::focusWidget())) return false;
+    // Never alter the hidden decks behind an editor/other preview, nor repeat
+    // a held key. Dispatch through the same bus as mouse/controller gestures.
+    if (key->isAutoRepeat() || engine_->exclusivePreviewActive()) return true;
+    const bool live = deckWorkspaces_->currentIndex()==1;
+    auto* target = live ? liveSet_->liveEngine() : engine_;
+    auto* targetBus = live ? liveSet_->liveBus() : bus_;
+    if (!target->deck(deck).track()) return true;
+    const auto control = jump != 0 ? ControlId::BeatJump :
+        (target->deck(deck).playing.load() ? ControlId::Stop : ControlId::Play);
+    targetBus->dispatch({deck,control,jump != 0 ? jump : 1.0},Origin::Ui);
+    key->accept();
+    return true;
+}
 
 void MainWindow::closeEvent(QCloseEvent* event)
 {
@@ -422,22 +469,35 @@ MainWindow::MainWindow(ControlBus* bus, AudioEngine* engine,
             [this](const QString&, bool) { updateAudioOutputLabel(); });
     engine_->switchPreparationOutput(QSettings().value("audio/preparationOutput").toString());
     auto* preparationMenu=settingsMenu->addMenu(tr("Preparation Output"));
+    preparationMenu->setObjectName("preparationOutputMenu");
     preparationMenu->setToolTipsVisible(true);
     connect(preparationMenu,&QMenu::aboutToShow,this,[this,preparationMenu] {
         preparationMenu->clear();
         const auto add=[this,preparationMenu](const QString& label,const QString& preference) {
             auto* action=preparationMenu->addAction(label); action->setCheckable(true);
+            action->setData(preference);
             action->setChecked(engine_->preparationOutputPreference()==preference);
-            action->setEnabled(preference!=engine_->outputDeviceName());
+            const bool shared = preference == QStringLiteral("__master__") ||
+                (!preference.isEmpty() && preference == engine_->outputDeviceName());
+            action->setToolTip(preference == QStringLiteral("__muted__")
+                ? tr("Disable the preparation/headphone output. Normal MASTER playback is unchanged when Live Queue is off.")
+                : shared
+                    ? tr("Shared output: preparation and live queue audio are both audible. Pause the live queue to audition edits by themselves.")
+                    : tr("Receive the full preparation mix and editor preview even when Live Queue is off. Channel headphone CUE overrides the mix with pre-fader monitoring. Normal MASTER playback is unchanged."));
             connect(action,&QAction::triggered,this,[this,preference] {
                 QString error; engine_->switchPreparationOutput(preference,&error);
                 QSettings().setValue("audio/preparationOutput",engine_->preparationOutputPreference());
                 if(!error.isEmpty()) statusBar()->showMessage(error,8000);
             });
         };
-        add(tr("Automatic · FLX4 headphones"),QString());
+        add(tr("Automatic · FLX4 headphones (otherwise muted)"),QString());
+        add(tr("Same as main output · shared"),QStringLiteral("__master__"));
         add(tr("Muted"),QStringLiteral("__muted__")); preparationMenu->addSeparator();
-        for(const auto& device:engine_->availableOutputDevices()) add(device.name,device.name);
+        for(const auto& device:engine_->availableOutputDevices())
+            add(device.name + (device.name==engine_->outputDeviceName() ? tr(" (shared with main)") : QString()),device.name);
+        preparationMenu->addSeparator();
+        auto* warning=preparationMenu->addAction(tr("Warning: shared output plays live + preparation together"));
+        warning->setObjectName("sharedPreparationWarning"); warning->setEnabled(false);
     });
     transitionPanel_->setHardwareInputFrozen(midi_->hardwareInputFrozen());
     refreshHardwareStateUi();
@@ -505,24 +565,34 @@ MainWindow::MainWindow(ControlBus* bus, AudioEngine* engine,
 
     auto* liveBanner=new QLabel(this);
     liveBanner->setObjectName("livePreparationBanner");
-    liveBanner->setText(tr("LIVE QUEUE • PREP → %1").arg(engine_->preparationOutputName().isEmpty() ? tr("MUTED") : engine_->preparationOutputName()));
-    liveBanner->setStyleSheet("QLabel { color: #52e2cf; font-weight: bold; padding: 4px; }");
-    liveBanner->setToolTip(tr("Controller controls follow the selected deck workspace. Live queue decks feed MASTER; preparation has its own output."));
+    const auto updatePreparationBanner=[liveBanner,this] {
+        const auto name=engine_->preparationOutputName();
+        const bool shared=engine_->preparationSharesMaster();
+        liveBanner->setText(shared ? tr("SHARED OUTPUT • LIVE + PREP → %1").arg(name.isEmpty() ? tr("UNAVAILABLE") : name)
+            : tr("LIVE QUEUE • PREP → %1").arg(name.isEmpty() ? tr("MUTED") : name));
+        liveBanner->setStyleSheet(shared ? "QLabel { color: #f0b45b; font-weight: bold; padding: 4px; }"
+            : "QLabel { color: #52e2cf; font-weight: bold; padding: 4px; }");
+        liveBanner->setToolTip(shared
+            ? tr("Shared output: live queue and preparation/editor audio are both audible. Pause live playback to audition edits by themselves. Live recordings retain only the live queue.")
+            : tr("Controller controls follow the selected workspace. If preparation is muted, choose Settings > Preparation Output > Same as main output, or connect a separate preparation device."));
+    };
+    updatePreparationBanner();
     statusBar()->addPermanentWidget(liveBanner); liveBanner->hide();
     auto* liveQueueAccess=new QPushButton(tr("Queue…"),this);
     liveQueueAccess->setObjectName("liveQueueAccess");
     liveQueueAccess->setToolTip(tr("Open live controls, including while auditioning in the editor"));
     statusBar()->addPermanentWidget(liveQueueAccess); liveQueueAccess->hide();
-    connect(liveSet_,&LiveSetSession::routingChanged,this,[liveBanner,this](bool active){
-        liveBanner->setText(tr("LIVE QUEUE • PREP → %1").arg(engine_->preparationOutputName().isEmpty() ? tr("MUTED") : engine_->preparationOutputName()));
+    connect(liveSet_,&LiveSetSession::routingChanged,this,[liveBanner,updatePreparationBanner](bool active){
+        updatePreparationBanner();
         liveBanner->setVisible(active);
     });
     connect(liveSet_,&LiveSetSession::routingChanged,this,[liveQueueAccess](bool active){liveQueueAccess->setVisible(active);});
-    connect(engine_,&AudioEngine::outputDeviceChanged,this,[liveBanner,this](const QString&,bool) {
-        liveBanner->setText(tr("LIVE QUEUE • PREP → %1").arg(engine_->preparationOutputName().isEmpty() ? tr("MUTED") : engine_->preparationOutputName()));
-    });
+    connect(engine_,&AudioEngine::outputDeviceChanged,this,updatePreparationBanner);
     const auto openSetRenderer = [this] {
         ensureSetPlanner();
+        // show()/raise() alone leave a minimized planner in the Dock on macOS.
+        // Restore the existing window so every queue entry point remains useful.
+        setRenderWindow_->setWindowState(setRenderWindow_->windowState() & ~Qt::WindowMinimized);
         setRenderWindow_->show(); setRenderWindow_->raise(); setRenderWindow_->activateWindow();
     };
     connect(renderSetAction,&QAction::triggered,this,openSetRenderer);
@@ -586,7 +656,9 @@ MainWindow::MainWindow(ControlBus* bus, AudioEngine* engine,
                 if (active)
                     statusBar()->showMessage(
                         engine_->liveProgramActive()
-                            ? tr("Editor preview → HEADPHONES. Live queue continues on speakers; preparation decks are temporarily locked.")
+                            ? (engine_->preparationSharesMaster()
+                                ? tr("Shared output: editor preview and live queue are both audible. Preparation decks are temporarily locked.")
+                                : tr("Editor preview → %1. Preparation decks are temporarily locked.").arg(engine_->preparationOutputName().isEmpty() ? tr("MUTED — choose a preparation output in Settings") : engine_->preparationOutputName()))
                             : tr("Transition Editor preview owns MASTER; the live workspace is locked."));
                 else
                     statusBar()->clearMessage();
@@ -885,6 +957,9 @@ MainWindow::MainWindow(ControlBus* bus, AudioEngine* engine,
             applyBeatGridEdit);
     connect(bus_, &ControlBus::eventDispatched, this,
             [this](const ControlEvent& event, Origin origin) {
+                if ((origin==Origin::Ui || origin==Origin::Midi) && event.id==ControlId::Play &&
+                    event.value>.5 && engine_->liveProgramActive() && !engine_->headphoneOutputAvailable())
+                    statusBar()->showMessage(tr("Preparation is muted. Choose Settings > Preparation Output > Same as main output, or a separate device."),8000);
                 if (origin != Origin::Midi ||
                     (event.id != ControlId::HeadphoneCue &&
                      event.id != ControlId::MasterCue) ||
@@ -892,8 +967,7 @@ MainWindow::MainWindow(ControlBus* bus, AudioEngine* engine,
                     engine_->headphoneOutputAvailable())
                     return;
                 statusBar()->showMessage(
-                    tr("Headphone cue needs DDJ-FLX4 audio: connect the "
-                       "controller, then reopen Settings > Audio Output"),
+                    tr("Choose an available preparation device in Settings > Preparation Output. Same as main output shares the speakers/headphones with the live queue."),
                     7000);
             });
     connect(transitionPanel_, &TransitionPanel::entryMarkerChanged, this,
@@ -948,6 +1022,7 @@ MainWindow::MainWindow(ControlBus* bus, AudioEngine* engine,
                         tr("Stem separation failed: %1").arg(error), 8000);
                 });
     }
+    qApp->installEventFilter(this);
 }
 
 void MainWindow::refreshLiveTransitionMarkers()
@@ -1279,9 +1354,11 @@ void MainWindow::updateAudioOutputLabel()
             ? tr("Waiting for audio output “%1” to reconnect. Choose another output in Settings > Audio Output.")
                   .arg(engine_->outputDevicePreference().isEmpty()
                       ? tr("System Default") : engine_->outputDevicePreference())
+        : engine_->preparationSharesMaster()
+            ? tr("Shared output on %1: live queue and preparation/editor audio play together. Pause the live queue to audition edits by themselves.").arg(outputName)
         : phones
             ? tr("Main audio uses %1; preparation/cue uses %2").arg(outputName,engine_->preparationOutputName())
-            : tr("Main audio is active. Choose a separate device in Settings > Preparation Output to audition while Live Queue plays."));
+            : tr("Preparation is muted while live routing is active, even after pause/stop. Choose Settings > Preparation Output > Same as main output, or a separate device."));
 }
 
 void MainWindow::rebuildAudioOutputMenu()
@@ -1459,7 +1536,7 @@ void MainWindow::onRecordingChanged(bool active, const QString& path)
     }
 }
 
-MainWindow::~MainWindow() { delete localControl_; midi_->setControlTarget(bus_,engine_); }
+MainWindow::~MainWindow() { if(qApp) qApp->removeEventFilter(this); delete localControl_; midi_->setControlTarget(bus_,engine_); }
 SetRenderWindow* MainWindow::ensureSetPlanner() {
     if(!setRenderWindow_) {
         setRenderWindow_=new SetRenderWindow(library_,store_,stems_,this);

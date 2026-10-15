@@ -1,6 +1,7 @@
 // Guard set continuity, tempo integration, source safety and portable WAV data.
 #include "SetRenderFixtures.h"
 #include "transitions/TransitionGraph.h"
+#include "library/SongCatalog.h"
 #include <QCoreApplication>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -152,6 +153,34 @@ int main(int argc,char** argv)
     auto stale=renderTransitionSet(bad,dir.filePath("stale.wav")); CHECK(!stale.completed); CHECK(!QFileInfo::exists(stale.outputPath));
     bad=request; bad.assets.push_back(setAssetProfile(*bad.assets[0]));
     CHECK(!planTransitionSet(bad).valid()); // never silently pick among compatible assets
+
+    // Defaults resolve compatible encodes but never override an explicit set
+    // choice or silently settle conflicting preferences for a shared song.
+    {
+        auto choices = request;
+        choices.catalogPath = dir.filePath("preferences-catalog.json");
+        SongCatalog catalog(choices.catalogPath);
+        const auto alternate = setAssetProfile(*request.assets[1]);
+        alternate->filePath = dir.filePath("alternate-middle.wav");
+        CHECK(QFile::copy(request.assets[1]->filePath, alternate->filePath));
+        choices.assets.push_back(alternate);
+        CHECK(!catalog.registerAsset(*request.assets[1]).isEmpty());
+        CHECK(!catalog.registerAsset(*alternate).isEmpty());
+        CHECK(!planTransitionSet(choices).valid());
+        QString preferenceError;
+        CHECK(catalog.setPreferredAssets(choices.transitions[0].id, {}, alternate->filePath, &preferenceError));
+        CHECK(planTransitionSet(choices).valid());
+        CHECK(planTransitionSet(choices).tracks[1]->filePath == alternate->filePath);
+        choices.assetPaths = {QString(), request.assets[1]->filePath, QString()};
+        CHECK(planTransitionSet(choices).tracks[1]->filePath == request.assets[1]->filePath);
+        choices.assetPaths.clear();
+        CHECK(catalog.setPreferredAssets(choices.transitions[1].id, request.assets[1]->filePath, {}, &preferenceError));
+        CHECK(!planTransitionSet(choices).valid());
+        CHECK(catalog.setPreferredAssets(choices.transitions[1].id, {}, {}, &preferenceError));
+        CHECK(QFile::remove(alternate->filePath));
+        CHECK(planTransitionSet(choices).valid());
+        CHECK(planTransitionSet(choices).tracks[1]->filePath == request.assets[1]->filePath);
+    }
 
     // A temporary saved loop must exit before handing the song to the next edge.
     bad=request; TransitionSavedLoop loop; loop.id="intro-loop"; loop.role=Role::ToDeck;

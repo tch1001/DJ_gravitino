@@ -9,6 +9,8 @@
 #include <QTemporaryDir>
 #include <QJsonArray>
 #include <QSettings>
+#include <QPushButton>
+#include <QMenu>
 #include <cstdio>
 int main(int argc,char** argv) {
     qputenv("QT_QPA_PLATFORM","offscreen"); QApplication app(argc,argv);
@@ -26,12 +28,40 @@ int main(int argc,char** argv) {
     gvt::MainWindow window(&bus,&engine,&library,&store,&recorder,&player,&midi,&master);
     const auto socket=dir.filePath("control.sock"); CHECK(window.startLocalControl(socket,&error));
     const auto call=[&](const QString& method,const QJsonObject& params=QJsonObject{}) { return ipcCall(socket,method,params); };
+    auto* prepMenu=window.findChild<QMenu*>("preparationOutputMenu"); CHECK(prepMenu);
+    if(prepMenu) {
+        prepMenu->aboutToShow();
+        QAction* shared=nullptr; QAction* automatic=nullptr;
+        for(auto* action:prepMenu->actions()) {
+            if(action->isCheckable() && action->data().toString()=="__master__") shared=action;
+            if(action->isCheckable() && action->data().toString().isEmpty()) automatic=action;
+        }
+        CHECK(shared && shared->isEnabled() && automatic);
+        CHECK(prepMenu->findChild<QAction*>("sharedPreparationWarning"));
+        if(shared && automatic) {
+            shared->trigger(); CHECK(engine.preparationSharesMaster());
+            CHECK(call("state")["result"].toObject()["routing"].toObject()["preparation_shared_with_master"].toBool());
+            CHECK(QSettings().value("audio/preparationOutput").toString()=="__master__");
+            automatic->trigger(); CHECK(!engine.preparationSharesMaster());
+        }
+    }
     CHECK(call("ping")["result"].toObject()["protocol_version"]==1);
     CHECK(call("help")["result"].toObject()["methods"].toObject().contains("queue.save"));
     CHECK(call("missing")["error"].toObject()["code"]==-32601);
     CHECK(call("queue.get")["result"].toObject()["entries"].toArray().isEmpty());
     auto* planner=window.findChild<gvt::SetRenderWindow*>(); CHECK(planner); CHECK(!planner->isVisible()); planner->setRequest(request);
     auto* live=window.findChild<gvt::LiveSetSession*>(); CHECK(live);
+    auto* queueButton=window.findChild<QPushButton*>("setRenderButton"); CHECK(queueButton);
+    if(queueButton) {
+        queueButton->click(); app.processEvents(); CHECK(planner->isVisible());
+        planner->showMinimized(); app.processEvents(); CHECK(planner->isMinimized());
+        queueButton->click(); app.processEvents();
+        CHECK(planner->isVisible() && !planner->isMinimized());
+        CHECK(call("queue.get")["result"].toObject()["entries"].toArray().size()==2);
+        planner->close(); app.processEvents(); CHECK(!planner->isVisible());
+        queueButton->click(); app.processEvents(); CHECK(planner->isVisible());
+        planner->close();
+    }
     auto queue=call("queue.get")["result"].toObject(); CHECK(queue["ready"]==true); CHECK(queue["entries"].toArray().size()==2);
     CHECK(queue["entries"].toArray()[0].toObject().contains("incoming_exit_seconds"));
     const auto saved=dir.filePath("saved.set.json"); CHECK(call("queue.save",{{"path",saved}}).contains("result"));

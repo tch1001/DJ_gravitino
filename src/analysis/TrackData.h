@@ -45,6 +45,9 @@ struct TrackData {
     // Local catalog alignment: canonical arrangement beat = analyzed asset
     // beat + this constant. It is never written into the audio file.
     double canonicalBeatOffset = 0.0;
+    // Manually aligned encodes are portable-transition assets, not substitutes
+    // for legacy .gvt's historical asset-local coordinates.
+    bool isAlignedReplacement = false;
     double canonicalBeatAtSec(double sec) const
     {
         return beatAtSec(sec) + canonicalBeatOffset;

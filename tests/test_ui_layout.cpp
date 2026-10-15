@@ -2,6 +2,7 @@
 #include "audio/MasterRecorder.h"
 #include "control/ControlBus.h"
 #include "library/TrackLibrary.h"
+#include "library/LibraryAnalysisInternal.h"
 #include "midi/MidiEngine.h"
 #include "transitions/TransitionEngine.h"
 #include "transitions/TransitionPlayback.h"
@@ -52,6 +53,7 @@
 #include <QTabWidget>
 #include <QTemporaryDir>
 #include <QTimer>
+#include <QDialog>
 #include <QThread>
 #include <QToolButton>
 #include <QTreeWidget>
@@ -269,6 +271,192 @@ void checkBeatSyncButtons(QApplication& app)
         engine.deck(1-i).tempoRatio.store(1.03456789);
         if(button) button->click();
         CHECK(std::abs(engine.deck(i).effectiveBpm()-engine.deck(1-i).effectiveBpm())<1e-10);
+    }
+}
+
+void typed_bpm_controls_playback_without_rewriting_grids(QApplication& app)
+{
+    using namespace gvt;
+    ControlBus bus; AudioEngine engine(&bus);
+    for (int deckIndex : {0, 1}) {
+        auto track = makeTrack("Typed BPM", {});
+        track->bpm = 127.987654321;
+        track->firstBeatSec = .123456789;
+        track->hotCues[0] = 2.75;
+        track->savedLoops[0] = {3.0, 5.0, "Keep loop"};
+        engine.deck(deckIndex).loadTrack(track);
+        DeckWidget widget(deckIndex, &bus, &engine);
+        widget.resize(600, 350); widget.show(); app.processEvents();
+        auto* field = widget.findChild<QLineEdit*>(QStringLiteral("deck%1BpmEdit").arg(deckIndex));
+        CHECK(field && field->isEnabled()); if (!field) continue;
+        auto* original = widget.findChild<QLabel*>(QStringLiteral("deck%1OriginalBpm").arg(deckIndex));
+        CHECK(original && original->text().contains("127.98765 →"));
+        const double otherRatio = engine.deck(1-deckIndex).tempoRatio.load();
+        int tempoEvents = 0, gridEdits = 0;
+        QObject::connect(&bus, &ControlBus::eventDispatched, &widget,
+            [&](const ControlEvent& e, Origin origin) {
+                if (e.deck == deckIndex && e.id == ControlId::Tempo && origin == Origin::Ui) ++tempoEvents;
+            });
+        QObject::connect(&widget, &DeckWidget::beatGridEditRequested, &widget,
+            [&](int, BeatGridCommand, double) { ++gridEdits; });
+        const auto type = [&](const QString& text) {
+            field->setFocus(); field->selectAll(); field->insert(text);
+        };
+        const auto key = [&](int code) {
+            QKeyEvent event(QEvent::KeyPress, code, Qt::NoModifier);
+            QApplication::sendEvent(field, &event);
+        };
+        // Focusing an unedited rounded display must never round the engine.
+        engine.deck(deckIndex).tempoRatio.store(1.0123456789012345);
+        QMetaObject::invokeMethod(&widget, "refresh");
+        field->setFocus(); key(Qt::Key_Return);
+        CHECK(engine.deck(deckIndex).tempoRatio.load() == 1.0123456789012345);
+        CHECK(tempoEvents == 0);
+        type("150.123456789");
+        QMetaObject::invokeMethod(&widget, "refresh");
+        CHECK(field->text() == "150.123456789");
+        CHECK(tempoEvents == 0);
+        key(Qt::Key_Return);
+        CHECK(std::abs(engine.deck(deckIndex).effectiveBpm()-150.123456789) < 1e-10);
+        CHECK(original && original->text().contains("127.98765 →"));
+        CHECK(tempoEvents == 1);
+        CHECK(engine.deck(1-deckIndex).tempoRatio.load() == otherRatio);
+        CHECK(track->bpm == 127.987654321 && track->firstBeatSec == .123456789);
+        CHECK(track->hotCues[0] == 2.75 && track->savedLoops[0].startSec == 3.0);
+        CHECK(track->savedLoops[0].endSec == 5.0 && gridEdits == 0);
+        type("135.25"); field->clearFocus(); app.processEvents();
+        CHECK(std::abs(engine.deck(deckIndex).effectiveBpm()-135.25) < 1e-10);
+        CHECK(tempoEvents == 2);
+        type("140"); key(Qt::Key_Escape); key(Qt::Key_Return);
+        CHECK(std::abs(engine.deck(deckIndex).effectiveBpm()-135.25) < 1e-10);
+        CHECK(tempoEvents == 2 && !field->isModified());
+        for (const QString& invalid : {QString(), QString("no"), QString("0"), QString("-1"), QString("9999"), QString("nan")}) {
+            type(invalid); key(Qt::Key_Return);
+            CHECK(tempoEvents == 2 && !field->isModified());
+        }
+        // Controller/replay tempo mirrors without feeding a UI event back.
+        bus.dispatch({deckIndex, ControlId::Tempo, 1.03456789}, Origin::Replay);
+        QMetaObject::invokeMethod(&widget, "refresh");
+        CHECK(std::abs(field->text().toDouble()-track->bpm*1.03456789) < 1e-8);
+        CHECK(tempoEvents == 2);
+        type("145");
+        auto replacement = makeTrack("Replacement", {});
+        engine.deck(deckIndex).loadTrack(replacement);
+        key(Qt::Key_Return); // even before the next refresh / trackChanged
+        CHECK(tempoEvents == 2 && !field->isModified());
+        type("150"); replacement->bpm = 90;
+        QMetaObject::invokeMethod(&widget, "refresh"); key(Qt::Key_Return);
+        CHECK(tempoEvents == 2);
+        engine.deck(deckIndex).loadTrack({}); widget.trackChanged();
+        CHECK(!field->isEnabled() && field->text().isEmpty());
+    }
+}
+
+void jog_scroll_preserves_transport_and_supports_trackpads()
+{
+    using namespace gvt;
+    ControlBus bus; AudioEngine engine(&bus);
+    auto track=makeTrack("Scroll jog",{}); engine.deck(0).loadTrack(track);
+    JogWheelWidget wheel(0,&bus); wheel.setPositionSec(1,true);
+    QList<ControlEvent> events;
+    QObject::connect(&bus,&ControlBus::eventDispatched,&wheel,[&](const ControlEvent& event,Origin origin) {
+        CHECK(origin==Origin::Ui); events.push_back(event);
+    });
+    const auto scroll=[&](QPoint pixels,QPoint angle) {
+        QWheelEvent event(QPointF(36,36),QPointF(36,36),pixels,angle,
+            Qt::NoButton,Qt::NoModifier,Qt::NoScrollPhase,false);
+        QApplication::sendEvent(&wheel,&event);
+        return event.isAccepted();
+    };
+    auto& deck=engine.deck(0); deck.seekSec(1);
+    CHECK(scroll({},QPoint(0,-120)));
+    CHECK(std::abs(deck.positionSec()-1.01)<2.0/kSampleRate);
+    CHECK(!deck.playing.load());
+    CHECK(scroll(QPoint(0,-10),QPoint(0,-120))); // Pixel input takes precedence.
+    CHECK(std::abs(deck.positionSec()-1.012)<2.0/kSampleRate);
+    CHECK(scroll(QPoint(5,0),{}));
+    CHECK(std::abs(deck.positionSec()-1.013)<2.0/kSampleRate);
+    CHECK(scroll({},QPoint(0,15))); // Fractional notch moves backwards.
+    CHECK(std::abs(deck.positionSec()-1.01175)<2.0/kSampleRate);
+    deck.seekSec(1); deck.play();
+    CHECK(scroll({},QPoint(0,-120)));
+    CHECK(deck.positionSec()==1 && deck.playing.load()); // Smooth queued adjustment.
+    float audio[1024]{}; engine.renderOffline(audio,512);
+    CHECK(deck.positionSec()>1+512.0/kSampleRate && deck.playing.load());
+    for(const auto& event:events) CHECK(event.id==ControlId::PlatterScratch);
+    const auto count=events.size();
+    CHECK(!scroll({},{}));
+    wheel.setPositionSec(0,false); CHECK(!scroll({},QPoint(0,-120)));
+    CHECK(events.size()==count);
+}
+
+void custom_loop_click_jumps_back_after_out_and_replays(QApplication& app)
+{
+    using namespace gvt;
+    ControlBus bus,replayBus; AudioEngine engine(&bus),replay(&replayBus);
+    auto track=makeTrack("Loop click","gvfp1:loop-click-out");
+    track->savedLoops[0]={1.375,2.625,"L1"}; track->hotCues[0]=.25;
+    engine.deck(0).loadTrack(track); replay.deck(0).loadTrack(track);
+    engine.deck(1).loadTrack(makeTrack("Loop incoming","gvfp1:loop-click-in"));
+    DeckWidget widget(0,&bus,&engine); widget.show();
+    widget.setPerformancePadMode(PerformancePadMode::Sampler); app.processEvents();
+    auto* pad=widget.findChild<QPushButton*>("deck0PerformancePad1"); CHECK(pad);
+    if(!pad) return;
+    int metadataChanges=0;
+    QObject::connect(&widget,&DeckWidget::trackPerformanceMetadataChanged,&widget,[&](int){++metadataChanges;});
+    QList<ControlEvent> events;
+    QObject::connect(&bus,&ControlBus::eventDispatched,&widget,[&](const ControlEvent& event,Origin){
+        if(event.id==ControlId::Stop || event.id==ControlId::Play ||
+            event.id==ControlId::SavedLoop1 || event.id==ControlId::TransitionCue1) events.push_back(event);
+    });
+    std::array<double,8> starts,ends; starts.fill(-1); ends.fill(-1);
+    starts[0]=1.375; ends[0]=2.625;
+    for(bool temporary:{false,true}) {
+        if(temporary) {
+            widget.setTemporaryTransitionCues(starts,ends,{"L1"},{});
+            replay.deck(0).setTransitionPerformanceSlots(starts,ends);
+        }
+        for(double position:{1.0,1.8,2.625,7.0}) {
+            for(auto* deck:{&engine.deck(0),&replay.deck(0)}) {
+                deck->stop(); deck->loopExit(); deck->seekSec(position); deck->play();
+            }
+            events.clear(); pad->click();
+            const auto loopControl=temporary ? ControlId::TransitionCue1 : ControlId::SavedLoop1;
+            if(position>=ends[0]) {
+                CHECK(events.size()>=3);
+                CHECK(events[0].id==ControlId::Stop && events[1].id==loopControl && events[2].id==ControlId::Play);
+            } else CHECK(events[0].id==loopControl);
+            for(const auto& event:events) replayBus.dispatch(event,Origin::Replay);
+            const double expected=position>=ends[0] ? starts[0] : position;
+            for(auto* deck:{&engine.deck(0),&replay.deck(0)}) {
+                CHECK(std::abs(deck->positionSec()-expected)<1.0/kSampleRate);
+                CHECK(deck->playing.load() && deck->loopActive.load() && !deck->previewActive());
+                CHECK(deck->loopStartSec.load()==starts[0] && deck->loopEndSec.load()==ends[0]);
+            }
+        }
+        // Stopped clicks remain momentary previews and release at Loop IN.
+        engine.deck(0).stop(); engine.deck(0).seekSec(7); pad->click();
+        CHECK(!engine.deck(0).playing.load() && engine.deck(0).positionSec()==starts[0]);
+    }
+    CHECK(metadataChanges==0 && track->savedLoops[0].startSec==starts[0] && track->savedLoops[0].endSec==ends[0]);
+    CHECK(track->hotCues[0]==.25);
+    // Capture the real mouse gesture as a portable transition, then replay it
+    // through semantic loop mapping instead of relying on the permanent pad.
+    widget.clearTemporaryTransitionCues();
+    auto& deck=engine.deck(0); deck.stop(); deck.loopExit(); deck.seekSec(7); deck.play();
+    TransitionRecorder recorder(&bus,&engine); recorder.start(0); pad->click();
+    auto recorded=recorder.finish();
+    CHECK(recorded.events.size()==3 && recorded.transitionLoops.size()==1);
+    GvtFile parsed; QString error;
+    CHECK(transitionParse(transitionSerialize(recorded),parsed,&error));
+    if(parsed.events.size()==3) {
+        CHECK(parsed.events[0].control==ControlId::Stop && !parsed.events[1].loopId.isEmpty() && parsed.events[2].control==ControlId::Play);
+        TransitionPlayer player(&bus,&engine); transitionPlayerUseExternalClock(&player,true);
+        CHECK(player.arm(parsed,0,true,&error));
+        transitionPlayerAdvanceToBeat(&player,parsed.events.back().beat+.0001);
+        CHECK(deck.playing.load() && deck.loopActive.load() && !deck.previewActive());
+        CHECK(std::abs(deck.positionSec()-starts[0])<1.0/kSampleRate);
+        player.abort();
     }
 }
 
@@ -860,6 +1048,40 @@ void tone_workspace_edits_notes_without_touching_automation_or_original_files(QA
         CHECK(engine.exclusivePreviewActive());
         if(stop)stop->click();
     }
+    // Glide easing/target hold and sampler filtering are separate, undoable edits.
+    auto* curve = editor.findChild<QComboBox*>("toneHoldGlideCurve");
+    auto* targetHold = editor.findChild<QDoubleSpinBox*>("toneHoldGlideHold");
+    auto* glideToggle = editor.findChild<QCheckBox*>("toneHoldGlideEnabled");
+    auto* filter = editor.findChild<QCheckBox*>("toneFilterEnabled");
+    auto* filterBeat = editor.findChild<QDoubleSpinBox*>("toneFilterBeat");
+    auto* cutoff = editor.findChild<QDoubleSpinBox*>("toneFilterToHz");
+    CHECK(curve && targetHold && glideToggle && filter && filterBeat && cutoff);
+    if (curve && targetHold && glideToggle && filter && filterBeat && cutoff) {
+        const QJsonValue notes = serializeTonePlay(*doc->file().tonePlay)["notes"];
+        glideToggle->setChecked(true);
+        curve->setCurrentIndex(curve->findData(true));
+        CHECK(doc->file().tonePlay->sustain->pitchGlide->smooth);
+        CHECK(doc->file().requirements.contains("tone-play-glide-curve.v1"));
+        const double oldDuration = doc->file().tonePlay->sustain->duration;
+        targetHold->setValue(targetHold->value() + 1);
+        QMetaObject::invokeMethod(targetHold, "editingFinished", Qt::DirectConnection);
+        CHECK(doc->file().tonePlay->sustain->duration == oldDuration + 1);
+        doc->undoStack()->undo(); CHECK(doc->file().tonePlay->sustain->duration == oldDuration);
+        filter->setChecked(true);
+        CHECK(doc->file().tonePlay->filter && doc->file().tonePlay->filter->enabled);
+        CHECK(doc->file().requirements.contains("tone-play-filter.v1"));
+        filterBeat->setValue(2);
+        QMetaObject::invokeMethod(filterBeat, "editingFinished", Qt::DirectConnection);
+        cutoff->setValue(4000);
+        QMetaObject::invokeMethod(cutoff, "editingFinished", Qt::DirectConnection);
+        CHECK(doc->file().tonePlay->filter->beat == 2 && doc->file().tonePlay->filter->toHz == 4000);
+        doc->undoStack()->undo(); CHECK(doc->file().tonePlay->filter->toHz == 6000);
+        doc->undoStack()->redo(); CHECK(doc->file().tonePlay->filter->toHz == 4000);
+        CHECK(serializeTonePlay(*doc->file().tonePlay)["notes"] == notes);
+        QMetaObject::invokeMethod(tone, "sustainAuditionRequested", Qt::DirectConnection);
+        CHECK(engine.exclusivePreviewActive());
+        if (stop) stop->click();
+    }
     // Tutor button is refused for tone-enabled files and explains why.
     auto toneFile=doc->file();toneFile.id.clear();toneFile.filePath.clear();
     const auto tonePath=store.save(toneFile,&error);CHECK(!tonePath.isEmpty());
@@ -1022,6 +1244,227 @@ void tone_slices_zoom_without_edits_and_note_ranges_copy_with_short_gates(QAppli
     mouse(viewport, QEvent::MouseButtonRelease, {edge + 16, rootY});
     CHECK(document.file().tonePlay->notes.back().duration == 1.0 / 32);
     CHECK(document.file().tonePlay->sourceStartBeat == 8 && document.file().tonePlay->sourceEndBeat == 9.5);
+    editor.close();
+}
+
+void editor_add_loop_schedules_transport_and_undo_as_one_edit(QApplication& app)
+{
+    using namespace gvt;
+    ControlBus bus; AudioEngine engine(&bus); TrackLibrary library; TransitionStore store;
+    TransitionRecorder recorder(&bus, &engine); TransitionPlayer player(&bus, &engine);
+    GvtFile file;
+    file.name = "Loop creation fixture"; file.from.title = "Out"; file.to.title = "In";
+    file.from.bpm = file.to.bpm = file.masterBpm = 120;
+    file.from.durationSec = file.to.durationSec = 60;
+    file.anchorFromBeat = 4; file.anchorToBeat = 8; file.endBeat = 6;
+    file.initialComplete = true; file.initialFrom.captured = file.initialTo.captured = true;
+    file.initialTo.positionBeat = 8;
+    TransitionHotCue cue; cue.id = "jump"; cue.role = Role::FromDeck; cue.trackBeat = 12;
+    file.transitionCues.push_back(cue);
+    GvtEvent press {1, Role::FromDeck, ControlId::TransitionCue1, 1, Curve::Step}; press.cueId = cue.id;
+    // Keep the cue held: the loop helper must latch before releasing its new pad.
+    file.events = {press}; file.requirements = {"timeline.v1", "temporary-cues.v1", "timeline-end.v1"};
+    QString error; auto path = store.save(file, &error); CHECK(!path.isEmpty());
+    CHECK(loadTransitionFile(path, file, &error));
+    TransitionEditorWindow editor(&engine, &library, &store, &recorder, &player);
+    editor.openTransition(file); app.processEvents();
+    auto* doc = editor.findChild<TransitionEditorDocument*>();
+    auto* timeline = editor.findChild<TransitionTimelineView*>("transitionEditorTimeline");
+    auto* action = editor.findChild<QAction*>("transitionEditorAddLoop");
+    CHECK(doc && timeline && action); if (!doc || !timeline || !action) return;
+    const auto original = transitionSerialize(doc->file());
+    timeline->setPlayheadBeat(3);
+    const auto runDialog = [&](const std::function<void(QDialog*)>& edit) {
+        QTimer::singleShot(0, &editor, [&] {
+            auto* dialog = editor.findChild<QDialog*>("transitionEditorAddLoopDialog");
+            CHECK(dialog); if (dialog) edit(dialog);
+        });
+        action->trigger(); app.processEvents();
+    };
+    runDialog([&](QDialog* d) {
+        CHECK(d->findChild<QLineEdit*>("addLoopSource")->text().toDouble() == 14);
+        const auto screenshot = qgetenv("GRAVITINO_LOOP_DIALOG_SCREENSHOT");
+        if (!screenshot.isEmpty()) CHECK(d->grab().save(QString::fromUtf8(screenshot)));
+        d->findChild<QPushButton*>("addLoopPreset2")->click();
+        auto* add = d->findChild<QPushButton*>("addLoopConfirm"); CHECK(add->isEnabled()); add->click();
+    });
+    CHECK(doc->file().transitionLoops.size() == 1);
+    CHECK(doc->file().transitionLoops[0].startTrackBeat == 14);
+    CHECK(doc->file().transitionLoops[0].endTrackBeat == 16);
+    CHECK(doc->file().events.size() == 6); CHECK(doc->file().endBeat == 11);
+    CHECK(doc->validationErrors().isEmpty());
+    auto trace = buildTransitionTransportTrace(doc->file(), {}, {}, 13);
+    auto repeated = trace.positionAt(Role::FromDeck, 7.5); CHECK(repeated && repeated->audible && repeated->loopPass >= 2);
+    CHECK(repeated && !repeated->previewing && std::abs(repeated->sourceBeat - 14.5) < .001);
+    auto exited = trace.positionAt(Role::FromDeck, 11.5); CHECK(exited && exited->audible && exited->loopId.isEmpty());
+    doc->undoStack()->undo(); CHECK(transitionSerialize(doc->file()) == original);
+    // The stopped incoming deck launches from its loop IN, then keeps playing
+    // after exit instead of returning to its anchor on pad release.
+    runDialog([&](QDialog* d) {
+        d->findChild<QComboBox*>("addLoopRole")->setCurrentIndex(1);
+        CHECK(d->findChild<QLineEdit*>("addLoopSource")->text().toDouble() == 8);
+        d->findChild<QPushButton*>("addLoopConfirm")->click();
+    });
+    trace = buildTransitionTransportTrace(doc->file(), {}, {}, 13);
+    repeated = trace.positionAt(Role::ToDeck, 8); CHECK(repeated && repeated->audible && !repeated->previewing && repeated->loopPass >= 2);
+    exited = trace.positionAt(Role::ToDeck, 11.5); CHECK(exited && exited->audible && exited->loopId.isEmpty());
+    doc->undoStack()->undo();
+    doc->mutate("Incoming already playing", [](GvtFile& f) { f.initialTo.playing = true; });
+    runDialog([&](QDialog* d) {
+        d->findChild<QComboBox*>("addLoopRole")->setCurrentIndex(1);
+        d->findChild<QComboBox*>("addLoopStartMode")->setCurrentIndex(1); // Explicit arm, no reseek.
+        CHECK(d->findChild<QLineEdit*>("addLoopSource")->text().toDouble() == 11);
+        d->findChild<QPushButton*>("addLoopConfirm")->click();
+    });
+    CHECK(std::none_of(doc->file().events.begin(), doc->file().events.end(), [](const auto& e) {
+        return e.role == Role::ToDeck && e.control == ControlId::Play;
+    }));
+    trace = buildTransitionTransportTrace(doc->file(), {}, {}, 13);
+    CHECK(std::abs(trace.positionAt(Role::ToDeck, 4)->sourceBeat - 12) < .001);
+    doc->undoStack()->undo(); doc->undoStack()->undo();
+    // Jump mode seeks to the exact fractional IN both ahead of and behind the
+    // current playhead. On incoming it must latch the pad, never its anchor.
+    doc->mutate("Incoming already playing", [](GvtFile& f) { f.initialTo.playing = true; });
+    for (int deck : {0, 1}) for (double source : {2.44626227343747, 17.44626227343747}) {
+        runDialog([&](QDialog* d) {
+            d->findChild<QComboBox*>("addLoopRole")->setCurrentIndex(deck);
+            d->findChild<QCheckBox*>("addLoopFollowPosition")->setChecked(false);
+            auto* field = d->findChild<QLineEdit*>("addLoopSource");
+            field->setText(QString::number(source, 'g', 17));
+            QMetaObject::invokeMethod(field, "textEdited", Q_ARG(QString, field->text()));
+            d->findChild<QPushButton*>("addLoopPreset0.5")->click();
+            CHECK(d->findChild<QComboBox*>("addLoopStartMode")->currentData().toBool());
+            auto* add = d->findChild<QPushButton*>("addLoopConfirm"); CHECK(add->isEnabled()); add->click();
+        });
+        trace = buildTransitionTransportTrace(doc->file(), {}, {}, 13);
+        const Role role = deck == 0 ? Role::FromDeck : Role::ToDeck;
+        auto at = trace.positionAt(role, 3);
+        CHECK(at && at->audible && at->loopActive && !at->previewing);
+        CHECK(at && std::abs(at->sourceBeat - source) < 1e-10);
+        at = trace.positionAt(role, 3.75);
+        CHECK(at && std::abs(at->sourceBeat - (source + .25)) < 1e-8);
+        doc->undoStack()->undo();
+    }
+    doc->undoStack()->undo();
+    // Definition-only creation adds no actions/end change; Cancel is inert.
+    runDialog([&](QDialog* d) {
+        d->findChild<QCheckBox*>("addLoopSchedule")->setChecked(false);
+        d->findChild<QPushButton*>("addLoopConfirm")->click();
+    });
+    CHECK(doc->file().events.size() == file.events.size() && doc->file().endBeat == file.endBeat);
+    doc->undoStack()->undo();
+    runDialog([&](QDialog* d) { d->reject(); });
+    CHECK(transitionSerialize(doc->file()) == original);
+    // Invalid manual coordinates and exhausted shared pads cannot create a
+    // broken recipe. Role switching still offers the other song's free bank.
+    runDialog([&](QDialog* d) {
+        d->findChild<QCheckBox*>("addLoopFollowPosition")->setChecked(false);
+        auto* source = d->findChild<QLineEdit*>("addLoopSource"); source->setText("nan");
+        QMetaObject::invokeMethod(source, "textEdited", Q_ARG(QString, QString("nan")));
+        CHECK(!d->findChild<QPushButton*>("addLoopConfirm")->isEnabled()); d->reject();
+    });
+    doc->mutate("Fill temporary bank", [](GvtFile& f) {
+        while(f.transitionCues.size()<8) { auto c=f.transitionCues[0]; c.id=QString("cue-%1").arg(f.transitionCues.size()); f.transitionCues.push_back(c); }
+    });
+    runDialog([&](QDialog* d) {
+        CHECK(!d->findChild<QPushButton*>("addLoopConfirm")->isEnabled());
+        d->findChild<QComboBox*>("addLoopRole")->setCurrentIndex(1);
+        CHECK(d->findChild<QPushButton*>("addLoopConfirm")->isEnabled()); d->reject();
+    });
+    doc->undoStack()->undo();
+    QFile saved(path); CHECK(saved.open(QIODevice::ReadOnly)); CHECK(QString::fromUtf8(saved.readAll()) == original);
+    CHECK(!doc->isDirty()); editor.close();
+}
+
+void editor_multiple_loops_are_sequenced_without_stale_exits(QApplication& app)
+{
+    using namespace gvt;
+    ControlBus bus; AudioEngine engine(&bus); TrackLibrary library; TransitionStore store;
+    TransitionRecorder recorder(&bus, &engine); TransitionPlayer player(&bus, &engine);
+    GvtFile file; file.name = "Multiple loop fixture";
+    file.from.title = "Out"; file.to.title = "In";
+    file.from.bpm = file.to.bpm = file.masterBpm = 120;
+    file.from.durationSec = file.to.durationSec = 60; file.endBeat = 24;
+    file.initialComplete = true; file.initialFrom.captured = file.initialTo.captured = true;
+    TransitionSavedLoop loop; loop.id = "first"; loop.role = Role::FromDeck;
+    loop.startTrackBeat = 4; loop.endTrackBeat = 8; file.transitionLoops.push_back(loop);
+    GvtEvent press {4, Role::FromDeck, ControlId::TransitionCue1, 1, Curve::Step}; press.loopId = loop.id;
+    auto release = press; release.value = 0;
+    file.events = {press, release, {12, Role::FromDeck, ControlId::LoopExit, 1, Curve::Step}};
+    TransitionEditorWindow editor(&engine, &library, &store, &recorder, &player);
+    editor.openTransition(file); app.processEvents();
+    auto* doc = editor.findChild<TransitionEditorDocument*>();
+    auto* timeline = editor.findChild<TransitionTimelineView*>();
+    auto* action = editor.findChild<QAction*>("transitionEditorAddLoop");
+    auto* table = editor.findChild<QTableWidget*>("transitionEditorLoopSequence");
+    CHECK(table && table->rowCount() == 1);
+    const auto original = transitionSerialize(doc->file());
+    const auto runDialog = [&](const std::function<void(QDialog*)>& edit) {
+        QTimer::singleShot(0, &editor, [&] {
+            auto* d = editor.findChild<QDialog*>("transitionEditorAddLoopDialog"); CHECK(d); if(d) edit(d);
+        });
+        action->trigger(); app.processEvents();
+    };
+    timeline->setPlayheadBeat(6);
+    runDialog([&](QDialog* d) {
+        auto* add = d->findChild<QPushButton*>("addLoopConfirm");
+        CHECK(!add->isEnabled()); // Never silently overwrite the first loop.
+        d->findChild<QCheckBox*>("addLoopReplaceActive")->setChecked(true);
+        CHECK(!add->isEnabled()); // Its old exit at 12 would cut the new loop short.
+        CHECK(d->findChild<QLabel*>("addLoopSummary")->text().contains("12"));
+        d->findChild<QPushButton*>("addLoopUntilNext")->click();
+        CHECK(add->isEnabled());
+        CHECK(d->findChild<QDoubleSpinBox*>("addLoopDuration")->value() == 6);
+        d->reject();
+    });
+    CHECK(transitionSerialize(doc->file()) == original);
+    runDialog([&](QDialog* d) {
+        d->findChild<QPushButton*>("addLoopAfterLast")->click();
+        CHECK(d->findChild<QDoubleSpinBox*>("addLoopWhen")->value() == 12);
+        d->findChild<QPushButton*>("addLoopPreset0.5")->click();
+        auto* add = d->findChild<QPushButton*>("addLoopConfirm"); CHECK(add->isEnabled()); add->click();
+    });
+    auto trace = buildTransitionTransportTrace(doc->file(), {}, {}, 25);
+    auto position = trace.positionAt(Role::FromDeck, 13.25);
+    CHECK(position && position->loopActive && std::abs(position->loopEndBeat - position->loopStartBeat - .5) < 1e-6);
+    CHECK(trace.positionAt(Role::FromDeck, 20.25)->loopActive == false);
+    CHECK(table->rowCount() == 2);
+    doc->undoStack()->undo(); CHECK(transitionSerialize(doc->file()) == original);
+    // A different song can loop simultaneously without a false conflict.
+    runDialog([&](QDialog* d) {
+        d->findChild<QComboBox*>("addLoopRole")->setCurrentIndex(1);
+        CHECK(d->findChild<QPushButton*>("addLoopConfirm")->isEnabled()); d->reject();
+    });
+    // Inserting before a future loop must exit BEFORE that next loop's press.
+    timeline->setPlayheadBeat(0);
+    runDialog([&](QDialog* d) {
+        d->findChild<QDoubleSpinBox*>("addLoopDuration")->setValue(4);
+        d->findChild<QPushButton*>("addLoopPreset1")->click();
+        auto* add = d->findChild<QPushButton*>("addLoopConfirm"); CHECK(add->isEnabled()); add->click();
+    });
+    trace = buildTransitionTransportTrace(doc->file(), {}, {}, 25);
+    position = trace.positionAt(Role::FromDeck, 8.25);
+    CHECK(position && position->loopActive && position->loopId == "first");
+    doc->undoStack()->undo();
+    // Length changes create stages of ONE saved loop, not competing definitions.
+    auto* beat = editor.findChild<QDoubleSpinBox*>("transitionEditorLoopSequenceBeat");
+    beat->setValue(8); editor.findChild<QPushButton*>("transitionEditorLoopHalf")->click();
+    CHECK(doc->file().transitionLoops.size() == 1); CHECK(table->rowCount() == 2);
+    CHECK(table->item(1, 3)->text().toDouble() == 2);
+    beat->setValue(10); editor.findChild<QPushButton*>("transitionEditorLoopHalf")->click();
+    CHECK(table->rowCount() == 3); CHECK(table->item(2, 3)->text().toDouble() == 1);
+    trace = buildTransitionTransportTrace(doc->file(), {}, {}, 25);
+    position = trace.positionAt(Role::FromDeck, 11.25);
+    CHECK(position && position->loopActive && position->loopEndBeat - position->loopStartBeat == 1);
+    editor.findChild<QAction*>("transitionEditorShowLoopSequence")->trigger();
+    editor.resize(1100, 760); app.processEvents();
+    const auto screenshot = qgetenv("GRAVITINO_LOOP_SEQUENCE_SCREENSHOT");
+    if (!screenshot.isEmpty()) CHECK(editor.grab().save(QString::fromUtf8(screenshot)));
+    doc->undoStack()->undo(); doc->undoStack()->undo();
+    CHECK(transitionSerialize(doc->file()) == original);
+    beat->setValue(18); editor.findChild<QPushButton*>("transitionEditorLoopHalf")->click();
+    CHECK(transitionSerialize(doc->file()) == original);
+    CHECK(editor.findChild<QLabel*>("transitionEditorLoopSequenceHelp")->text().contains("no active"));
     editor.close();
 }
 
@@ -1285,6 +1728,22 @@ void editor_audio_matches_perform_and_explains_the_two_beat_rulers(QApplication&
     if (!play || !stop || !timeline || !table || !tabs || !meaning || !source || !snap || !initial)
         return;
     CHECK(snap->currentData().toDouble() == 0.0);
+    // The first interaction must really be unsnapped, before toggling the combo.
+    const QPointF rulerPoint(135,10); // 31 pixels after beat zero, not a grid division.
+    const auto clickRuler=[&] {
+        QMouseEvent press(QEvent::MouseButtonPress,rulerPoint,rulerPoint,
+            Qt::LeftButton,Qt::LeftButton,Qt::NoModifier);
+        QMouseEvent release(QEvent::MouseButtonRelease,rulerPoint,rulerPoint,
+            Qt::LeftButton,Qt::NoButton,Qt::NoModifier);
+        QApplication::sendEvent(timeline,&press);
+        QApplication::sendEvent(timeline,&release);
+    };
+    clickRuler();
+    CHECK(std::fabs(timeline->playheadBeat()-31.0/timeline->pixelsPerBeat())<1e-9);
+    snap->setCurrentIndex(snap->findData(.0625)); clickRuler();
+    CHECK(std::fabs(timeline->playheadBeat()-std::round(31.0/timeline->pixelsPerBeat()/.0625)*.0625)<1e-9);
+    snap->setCurrentIndex(snap->findData(0.0));
+    timeline->setPlayheadBeat(0);
     CHECK(table->horizontalHeaderItem(0)->text().contains("When"));
     table->setCurrentCell(0, 0);
     app.processEvents();
@@ -1373,6 +1832,72 @@ void editor_audio_matches_perform_and_explains_the_two_beat_rulers(QApplication&
         document->undoStack()->undo();
     }
     editor.close();
+}
+
+void editor_waits_for_the_preferred_audio_instead_of_auditioning_another_encode(QApplication& app)
+{
+    using namespace gvt;
+    QTemporaryDir dir;
+    const auto oldCatalog = qgetenv("GRAVITINO_CATALOG_PATH");
+    const auto oldCache = qgetenv("GRAVITINO_CACHE_DIR");
+    qputenv("GRAVITINO_CATALOG_PATH", dir.filePath("catalog.json").toUtf8());
+    qputenv("GRAVITINO_CACHE_DIR", dir.filePath("cache").toUtf8());
+    {
+        auto a = makeTrack("Original", "gvfp1:default-original");
+        auto b = makeTrack("Incoming", "gvfp1:default-incoming");
+        auto alternate = makeTrack("Preferred", "gvfp1:default-alternate");
+        a->filePath = dir.filePath("original.wav"); b->filePath = dir.filePath("incoming.wav");
+        alternate->filePath = dir.filePath("preferred.wav");
+        TrackLibrary library;
+        for (const auto& track : {a, b, alternate}) {
+            QFile file(track->filePath); CHECK(file.open(QIODevice::WriteOnly)); file.write("test fixture"); file.close();
+            track->songId = library.songCatalog()->registerAsset(*track);
+        }
+        QString error;
+        CHECK(library.songCatalog()->confirmBinding(a->filePath, a->songId, 0, &error));
+        CHECK(library.songCatalog()->confirmBinding(b->filePath, b->songId, 0, &error));
+        CHECK(library.songCatalog()->confirmBinding(alternate->filePath, a->songId, 0, &error));
+        alternate->songId = a->songId;
+        std::atomic_bool released = false;
+        detail::setLibraryAnalyzerForTesting(library,
+            [&](const QString& path, QString*, const detail::AnalysisProgress&) {
+                if (path == alternate->filePath) {
+                    while (!released.load()) QThread::msleep(1);
+                    return alternate;
+                }
+                return path == a->filePath ? a : b;
+            });
+        library.scanFolder(dir.path());
+        const auto wait = [&](const auto& predicate) {
+            QElapsedTimer timer; timer.start();
+            while (!predicate() && timer.elapsed() < 5000) { app.processEvents(); QThread::msleep(1); }
+            return predicate();
+        };
+        for (int row = 0; row < library.trackCount(); ++row)
+            if (library.pathAt(row) != alternate->filePath) library.prioritizeAnalysis(row);
+        CHECK(wait([&] {
+            int ready = 0; for (int row = 0; row < library.trackCount(); ++row) if (library.trackAt(row)) ++ready;
+            return ready == 2;
+        }));
+        TransitionStore store; store.setSongCatalog(library.songCatalog());
+        auto file = setFixtureTransition(a, b);
+        CHECK(library.songCatalog()->confirmEndpointBinding(file.id, true, a->songId, &error));
+        CHECK(store.setPreferredAssets(file, alternate->filePath, b->filePath, &error));
+        ControlBus bus; AudioEngine engine(&bus);
+        engine.deck(0).loadTrack(a); engine.deck(1).loadTrack(b);
+        TransitionEditorWindow editor(&engine, &library, &store, nullptr, nullptr);
+        editor.openTransition(file);
+        auto* label = editor.findChild<QLabel*>("transitionEditorOutgoingAudio");
+        CHECK(label && label->text().contains("unresolved"));
+        released.store(true);
+        CHECK(wait([&] { return label && label->text().contains("preferred.wav"); }));
+        CHECK(engine.deck(0).track() == a && engine.deck(1).track() == b);
+        auto* document = editor.findChild<TransitionEditorDocument*>();
+        CHECK(document && !document->isDirty());
+        editor.close();
+    }
+    qputenv("GRAVITINO_CATALOG_PATH", oldCatalog);
+    qputenv("GRAVITINO_CACHE_DIR", oldCache);
 }
 
 void editor_drag_guides_follow_the_marker_not_the_pointer(QApplication& app)
@@ -1694,6 +2219,48 @@ void editor_eq_gestures_stop_at_neutral_and_typed_boosts_are_preserved(QApplicat
     editor.close();
 }
 
+void deck_keyboard_shortcuts_follow_the_visible_workspace_without_stealing_typing(QApplication& app)
+{
+    using namespace gvt;
+    ControlBus bus; AudioEngine engine(&bus); TrackLibrary library; TransitionStore store;
+    TransitionRecorder recorder(&bus,&engine); TransitionPlayer player(&bus,&engine); MidiEngine midi(&bus,&engine);
+    MainWindow window(&bus,&engine,&library,&store,&recorder,&player,&midi);
+    engine.deck(0).loadTrack(makeTrack("Keyboard A","key-a"));engine.deck(1).loadTrack(makeTrack("Keyboard B","key-b"));
+    window.show();window.activateWindow();window.setFocus();app.processEvents();
+    int uiEvents=0;
+    QObject::connect(&bus,&ControlBus::eventDispatched,&window,[&](const ControlEvent&,Origin origin){if(origin==Origin::Ui)++uiEvents;});
+    auto key=[&](QWidget* recipient,int value,Qt::KeyboardModifiers modifiers=Qt::NoModifier,bool repeat=false) {
+        QKeyEvent event(QEvent::KeyPress,value,modifiers,QString(QChar(value).toLower()),repeat);
+        QApplication::sendEvent(recipient,&event);
+    };
+    key(&window,Qt::Key_S);CHECK(engine.deck(0).playing.load());CHECK(!engine.deck(1).playing.load());
+    key(&window,Qt::Key_S,Qt::NoModifier,true);CHECK(engine.deck(0).playing.load());CHECK(uiEvents==1);
+    key(&window,Qt::Key_S);CHECK(!engine.deck(0).playing.load());
+    key(&window,Qt::Key_K);CHECK(engine.deck(1).playing.load());key(&window,Qt::Key_K);CHECK(!engine.deck(1).playing.load());
+    engine.deck(0).seekSec(6);engine.deck(1).seekSec(7);
+    key(&window,Qt::Key_A);CHECK(std::abs(engine.deck(0).positionSec()-2)<1e-6);
+    key(&window,Qt::Key_D);CHECK(std::abs(engine.deck(0).positionSec()-6)<1e-6);
+    key(&window,Qt::Key_J);CHECK(std::abs(engine.deck(1).positionSec()-3)<1e-6);
+    key(&window,Qt::Key_L);CHECK(std::abs(engine.deck(1).positionSec()-7)<1e-6);
+    const auto before=uiEvents;key(&window,Qt::Key_A,Qt::ControlModifier);key(&window,Qt::Key_S,Qt::ShiftModifier);CHECK(uiEvents==before);
+    QLineEdit text(&window);text.show();text.setFocus();key(&text,Qt::Key_S);CHECK(text.text()=="s");CHECK(uiEvents==before);
+    QDoubleSpinBox number(&window);number.show();number.setFocus();key(&number,Qt::Key_K);CHECK(uiEvents==before);
+    QComboBox combo(&window);combo.addItems({"Apple","Date"});combo.show();combo.setFocus();key(&combo,Qt::Key_D);CHECK(uiEvents==before);
+    QDialog other(&window);other.show();other.activateWindow();key(&other,Qt::Key_S);CHECK(uiEvents==before);other.hide();
+    auto* live=window.findChild<LiveSetSession*>();auto* workspace=window.findChild<QComboBox*>("deckWorkspace");CHECK(live&&workspace);
+    if(live&&workspace) {
+        live->liveEngine()->deck(0).loadTrack(makeTrack("Live A","live-a"));
+        live->liveEngine()->deck(1).loadTrack(makeTrack("Live B","live-b"));
+        workspace->setCurrentIndex(1);window.activateWindow();window.setFocus();app.processEvents();
+        key(&window,Qt::Key_S);CHECK(live->liveEngine()->deck(0).playing.load());CHECK(!engine.deck(0).playing.load());
+        live->liveEngine()->deck(1).seekSec(7);key(&window,Qt::Key_J);CHECK(std::abs(live->liveEngine()->deck(1).positionSec()-3)<1e-6);
+        CHECK(std::abs(engine.deck(1).positionSec()-7)<1e-6);CHECK(uiEvents==before);
+        live->liveEngine()->deck(0).stop();workspace->setCurrentIndex(0);window.setFocus();app.processEvents();
+    }
+    struct SilentPreview : AudioPreviewSource {void read(float* p,int n) noexcept override {std::fill(p,p+2*n,0.f);}} preview;
+    QString error;CHECK(engine.acquireExclusivePreview(&preview,&error));key(&window,Qt::Key_S);CHECK(!engine.deck(0).playing.load());CHECK(uiEvents==before);engine.releaseExclusivePreview(&preview);
+}
+
 int main(int argc, char** argv)
 {
     qputenv("QT_QPA_PLATFORM", QByteArrayLiteral("offscreen"));
@@ -1710,7 +2277,11 @@ int main(int argc, char** argv)
                 .toUtf8());
 
     checkBeatSyncButtons(app);
+    deck_keyboard_shortcuts_follow_the_visible_workspace_without_stealing_typing(app);
+    typed_bpm_controls_playback_without_rewriting_grids(app);
     checkCustomBankSwitching(app);
+    jog_scroll_preserves_transport_and_supports_trackpads();
+    custom_loop_click_jumps_back_after_out_and_replays(app);
     custom_stem_echo_records_every_action_and_restores_without_touching_song_cues(app);
     tone_slices_zoom_without_edits_and_note_ranges_copy_with_short_gates(app);
     checkVirtualKnobOrientation();
@@ -1722,8 +2293,11 @@ int main(int argc, char** argv)
         qputenv("GRAVITINO_TRANSITIONS_DIR", parityDirectory.path().toUtf8());
         editor_audio_matches_perform_and_explains_the_two_beat_rulers(app);
         editor_audio_matches_perform_and_explains_the_two_beat_rulers(app, true);
+        editor_waits_for_the_preferred_audio_instead_of_auditioning_another_encode(app);
         tone_workspace_edits_notes_without_touching_automation_or_original_files(app);
         editor_event_types_and_auto_apply_keep_the_selected_action(app);
+        editor_add_loop_schedules_transport_and_undo_as_one_edit(app);
+        editor_multiple_loops_are_sequenced_without_stale_exits(app);
         editor_eq_gestures_stop_at_neutral_and_typed_boosts_are_preserved(app);
         live_reload_preserves_unsaved_edits_and_running_preview(app);
         qputenv("GRAVITINO_TRANSITIONS_DIR", previousDirectory);

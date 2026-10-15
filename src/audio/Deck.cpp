@@ -1417,11 +1417,14 @@ void Deck::seekSec(double sec)
     if (loopActive.load(std::memory_order_acquire)) {
         const double start = loopStartSec.load(std::memory_order_acquire);
         const double end = loopEndSec.load(std::memory_order_acquire);
-        const double targetSec = targetFrame / static_cast<double>(kSampleRate);
         if (!std::isfinite(start) || !std::isfinite(end) ||
-            targetSec < start || targetSec >= end) {
+            targetFrame < start * static_cast<double>(kSampleRate) ||
+            targetFrame >= end * static_cast<double>(kSampleRate)) {
             // External seeks outside an active loop use Serato-style exit:
             // deactivate the loop but preserve its stored bounds.
+            // Compare in the engine's frame coordinates: dividing a fractional
+            // IN back to seconds can round one ULP below IN and exit the loop
+            // immediately when its own saved pad retriggers it.
             loopActive.store(false, std::memory_order_release);
         }
     }

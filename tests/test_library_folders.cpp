@@ -88,6 +88,7 @@ TrackDataPtr track(const QString& path) {
 }
 void analyze(TrackLibrary& library, const QString& root) {
     detail::setLibraryAnalyzerForTesting(library, [](const QString& path, QString*, const detail::AnalysisProgress&) { return track(path); });
+    library.setAutoLoadingPaused(false);
     library.scanFolder(root);
     CHECK(until([&] {
         for (int i=0;i<library.trackCount();++i) if (!library.trackAt(i)) return false;
@@ -200,7 +201,7 @@ void failed_catalog_commit_rolls_audio_and_destination_cache_back() {
 
 void active_analysis_is_protected_but_queued_tracks_can_move() {
     Fixture f; for(int i=0;i<6;++i) f.song(QString::number(i)+".wav");
-    TrackLibrary library; std::atomic_bool released=false;
+    TrackLibrary library; library.setAutoLoadingPaused(false); std::atomic_bool released=false;
     detail::setLibraryAnalyzerForTesting(library,[&](const QString& path,QString*,const detail::AnalysisProgress& progress) {
         while(!released) { progress(.2,"Working"); QThread::msleep(2); }
         return track(path);
@@ -211,6 +212,8 @@ void active_analysis_is_protected_but_queued_tracks_can_move() {
     CHECK(error.contains("analyzed"));
     CHECK(library.moveTracks({f.root+"/5.wav"},f.root+"/Queue",&error));
     // A cancelled generation can still be holding the old source path.
+    QTemporaryDir empty;
+    library.scanFolder(empty.path()); // Same-root reopen no longer cancels jobs.
     library.scanFolder(f.root);
     CHECK(!library.moveTracks({f.root+"/0.wav"},f.root+"/Queue",&error));
     released=true;
@@ -236,7 +239,7 @@ void the_real_analyzer_reloads_moved_user_grids_and_cues_unchanged() {
     QString error,id,fingerprint; QJsonObject expected;
     const auto target=f.root+"/Moved/Real.wav";
     {
-        TrackLibrary library; library.scanFolder(f.root);
+        TrackLibrary library; library.setAutoLoadingPaused(false); library.scanFolder(f.root);
         CHECK(until([&]{return bool(library.trackAt(0));}));
         if(!library.trackAt(0)) return;
         auto edited=*library.trackAt(0); edited.bpm=129.125; edited.firstBeatSec=-.35;
@@ -252,7 +255,7 @@ void the_real_analyzer_reloads_moved_user_grids_and_cues_unchanged() {
         CHECK(json(cacheFor(target))==expected);
     }
     {
-        TrackLibrary reopened; reopened.scanFolder(f.root);
+        TrackLibrary reopened; reopened.setAutoLoadingPaused(false); reopened.scanFolder(f.root);
         CHECK(until([&]{return bool(reopened.trackAt(0));}));
         const auto restored=reopened.trackAt(0); if(!restored) return;
         CHECK(restored->filePath==target && restored->bpm==129.125 && restored->firstBeatSec==-.35);
@@ -325,7 +328,7 @@ void unfiled_is_a_live_root_only_view_not_a_real_folder() {
     f.song("acacia/Filed song.mp3");
     f.song("Indian/Nested/Deep song.mp3");
     put(f.base + "/Elsewhere/External.mp3", "external audio");
-    TrackLibrary library;
+    TrackLibrary library; library.setAutoLoadingPaused(false);
     detail::setLibraryAnalyzerForTesting(library, [](const QString& path, QString*, const detail::AnalysisProgress&) { return track(path); });
     library.scanFolder(f.root);
     TransitionStore store; ControlBus bus; AudioEngine engine(&bus);

@@ -121,7 +121,8 @@ no widgets) so they stay testable headless.
   and analysis pools. Commands use a producer-side queue; callback reads only
   PCM/timestamps and atomics, never that queue's mutex. Underruns are counted;
   a deliberately short final callback is not starvation. While its exclusive
-  preview lease is held, the live callback reads that ring into MASTER and
+  preview lease is held, the live callback reads that ring into the selected
+  preparation output (and MASTER unless occupied by the live program) and
   neither renders nor advances the live decks. All live ControlBus origins and
   deck-loading UI are blocked for the lease. Lease release drains any
   in-flight callback before the private source can be destroyed. The callback
@@ -169,11 +170,22 @@ Deck B PCM ─▶ tempo/trim/EQ/filter/FX ─┤─▶ channel fader ─┘
 - Tracks are fully decoded to memory (`TrackData`, mono-summed peaks for UI +
   stereo f32 PCM). Miniaudio decodes MP3, FLAC, WAV, and AIFF into the engine's
   common 48 kHz stereo representation.
+- Saved-loop retriggers retain fractional IN exactly. `Deck::seekSec` compares
+  destination and loop bounds in frame coordinates to avoid a seconds round-trip
+  falsely exiting at IN. Ordinary seeks outside the half-open loop still exit it.
 - Tempo: ratio = targetBPM/trackBPM. With KEY LOCK off, linear-interpolation
   resampling changes pitch like a turntable. With it on, per-deck Signalsmith
   Stretch time-stretching preserves musical pitch; scratch remains direct.
   The pitch fader has persisted Serato-style ±8%, ±16%, and ±50% ranges;
   selecting a different range never changes the current ratio by itself.
+  Each deck also has an editable playback BPM field. Enter or focus loss
+  dispatches the exact requested BPM/native-BPM ratio through ControlBus as
+  `Tempo` (engine limits 0.01..4, independent of the selected fader range).
+  Escape cancels; invalid values restore the current tempo. UI polling retains
+  in-progress text and never rounds the ratio on an unedited focus/blur. Track
+  or native-grid replacement discards stale text. This changes playback only,
+  without editing the native grid, anchor, hot cues or saved loops; preparation
+  and live workspaces use their existing independent buses.
 - Touch-gated platter scratching follows an atomic physical-position target
   using two sample-clock 6 ms smoothers (roughly 12 ms group delay). Sparse MIDI
   packets no longer become isolated callback-sized bursts separated by silence.
@@ -341,6 +353,102 @@ queued analysis, temporary UI dialogs, and loaded-deck/selection continuity.
 
 ## Transition record/replay
 
+### Explicit replacement-audio alignment
+
+`AudioAlignmentDialog` is available from the song context menu and from each
+portable transition endpoint. It imports/prioritizes the new file, displays
+stacked band/PCM waveforms around editable landmarks, and provides private A/B
+audition through an exclusive `AudioPreviewSource` lease. No live deck is
+replaced. Editors, playback, recordings, stem jobs and live/export work must be
+idle; the guard is checked again before audition and saving. Choosing a file
+may create its normal analysis cache; Cancel never commits an alignment.
+
+`calculateAudioAlignment` is pure: for the explicitly confirmed same arrangement,
+the replacement inherits the reference's **effective** BPM, its local grid anchor
+shifted by `replacementSeconds - referenceSeconds`, and its canonical offset.
+Consequently every canonical beat, quantized local beat, cue, saved loop and
+tone slice moves by one constant time offset with no detector-rounding drift.
+The dialog's lower grid previews that result. Incompatible BPMs are refused,
+but whole-song/remaining lengths need not match. Extra or shortened intros and
+outros are allowed if all required audio remains present at the aligned offset.
+One landmark and enough audio do not prove musical correspondence: the user
+must audition/confirm that the music stays aligned throughout the transition
+sections. Different structure within those sections needs a separate transition,
+not nonlinear/time-warp remapping. Automatic identity/fingerprint matching is
+unchanged; this is an explicit user-confirmed local replacement.
+
+`AudioAlignmentCoverage` derives required original-source ranges for every
+currently matching portable endpoint using the editor's transport trace (play,
+pauses, cue gestures, loops, jumps and authored tempo). Tone-play source slices
+are included separately. Unused pad definitions and paused positions are not
+audio; existing silence beyond the original EOF is not fabricated. The resulting
+ranges, shifted by the proposed constant offset, must fit the replacement to
+within one decoded sample. Errors name the affected transition/role and exact
+required/available seconds. This is an audio-coverage check, not an acoustic
+identity detector. The UI caches source requirements while dragging, invalidates
+on reference grid/store changes, and explains every disabled Save condition.
+Save rechecks fresh requirements before writing anything. Projection work is
+bounded and overly large/unsupported timelines fail with an explicit explanation.
+
+`TrackLibrary::alignReplacement` verifies both current file hashes, effective
+saved grids and catalog freshness, then writes only the replacement's grid and
+local canonical binding. It preserves permanent cue/loop seconds and unknown
+cache fields. Prior cache bytes go to `cache/preserved`; the catalog is backed up
+under `alignment-backups` beside the catalog. The two files commit individually
+with QSaveFile; a catalog error restores the exact prior replacement cache.
+No audio or transition file is rewritten, renamed or removed. Conflicting
+existing transition bindings are refused. All currently matching portable
+endpoints receive confirmed local bindings; original and replacement remain
+selectable assets. Newly imported recipes still require matching/confirmation.
+`alignment` provenance survives catalog registration, and catalog profiles/set
+exports retain the effective replacement grid and `isAlignedReplacement` flag.
+Scanning a library root includes its explicitly aligned assets outside that root
+(e.g. Downloads), provided their files still exist. It does not import unrelated
+catalog songs or move/copy the replacement. The saved path must remain available.
+Legacy `.gvt` matching refuses manually aligned replacements rather than silently
+extending historical asset-local bindings; use the existing portable conversion.
+Replacement stems are prepared through the usual per-audio-fingerprint cache.
+
+Transition-list playing-FROM priority uses `TransitionStore::matchesEndpoint`,
+the same confirmed canonical-song matching as deck loading/preflight. It must
+not regress to fingerprint-only `matchTrack`: alternate encodes intentionally
+have different fingerprints. The proxy's refresh key includes file path and
+song identity, plus a model binding revision so alignment takes effect without
+reloading the playing deck. Ordinary analysis progress does not force a re-sort.
+
+Right-click a transition → **Default audio…** selects outgoing/incoming files
+independently. The local catalog's optional `preferredAssets` map stores paths
+under `transition-id:outgoing|incoming`, outside portable recipes and cue/grid
+caches. `TransitionStore::setPreferredAssets` revalidates compatibility; the
+catalog checks current disk state and writes both preferences atomically.
+Folder relocation updates preference paths in the same catalog commit. Missing
+or incompatible preferences never authorize a new match; the dialog explains
+unavailable defaults and offers Ask to clear them. Cancel writes nothing.
+
+Library loading honors a compatible available default before prompting, but
+always retains a compatible playing outgoing deck. Editor resolution prioritizes
+the chosen default's analysis and waits for it instead of silently auditioning
+another ready encode. Set planning honors defaults only without explicit asset
+choices; conflicting defaults for a shared middle song still require a choice.
+Changing preferences never retargets already loaded/playing audio or rewrites
+transition documents. No public format/version or matching-evidence change.
+
+Regression coverage: `test_audio_alignment` uses disposable audio/catalog/cache
+fixtures only, tests fractional/negative coordinates, quantize phase, live/editor
+setup and loop timing, longer/shorter endings, missing required sections,
+delayed launches, repeated/exit loops, jumps/tempo and tone slices,
+set-export profiles, A/B leases, zoom/scroll, Cancel,
+byte-identical original caches/recipes, preserved permanent cues/loops, backups,
+rollback and stale-file/grid/catalog refusal. Never run a real library transplant
+as an agent smoke test without the user's explicit choice of files/landmarks.
+
+Main-window transport shortcuts (`S/K` play/pause, `A/D` and `J/L` ±8 beats)
+dispatch UI-origin events to the **visible** workspace's ControlBus, preserving
+recording, normal live takeover, beat-jump clamping and preparation isolation.
+They are non-repeating and ignored for modifiers, text/spin/combo editing,
+popups, dialogs, non-main windows and exclusive editor preview. No audio engine
+or MIDI mapping changes are involved. `test_ui_layout` covers these boundaries.
+
 `TransitionStore` watches both supported extensions and the library directory,
 debounces file events (including atomic replacement saves), and uses a two-second
 metadata fallback. Content hashes avoid reparsing unchanged recipes and needless
@@ -418,7 +526,13 @@ motion is ignored. Each projected pixel sends 0.02 `PlatterScratch` tick
 position-adjustment path
 without changing PLAY state. Pointer deltas are incremental, so direction can
 reverse within a gesture while the disc rotation continues to follow actual
-track position. The FLX4's touch-gated mapping is unchanged. Transient pad-bank
+track position. Mouse-wheel input on that same platter sends one scratch tick
+per 120 angle units (10 ms per notch); trackpad pixel deltas take precedence
+and use the drag's 0.2 ms/pixel sensitivity. Down/right moves forward and
+up/left backward along the dominant axis. Fractional deltas are retained;
+zero input or an empty/disabled deck does nothing. Scrolling uses ControlBus
+without platter touch, preserving stopped positioning and smooth running
+transport. The FLX4's touch-gated mapping is unchanged. Transient pad-bank
 feedback is fixed-height, horizontally ignored, and elided with its full text
 in a tooltip, so long CUSTOM help cannot alter the deck's width. A mapped
 HOT CUE pad also remains held while dragged to PLAY; dropping there dispatches
@@ -466,7 +580,8 @@ path for mouse/double-click/hardware LOAD requests. Internal progress callbacks
 report decoding, waveform, fingerprint, BPM and key stages; the model exposes
 fraction/active/error roles without changing the six table columns. Fractions
 are monotonically weighted work estimates, not a remaining-time prediction;
-100% is published only after successful library registration. Cache hits report
+100% is published after successful library registration; deferred long recordings
+show plain "not loaded" status without a progress bar. Cache hits report
 only decoding/waveform work. Decoding measures compressed-file read position
 through the same miniaudio decoder rather than querying MP3 frame length (which
 can decode the entire file again). PCM parity with the original file reader is
@@ -480,8 +595,47 @@ an exclusive editor preview lease, or a library reset cancel it. Worker errors
 clear the pending load and expose a retryable diagnostic. Background failures
 remain visible in the row tooltip. Permanent grids, hot cues/saved loops,
 transition files, catalog matching rules and cache schema are unchanged.
-This is queue responsiveness, not lazy loading: directory discovery is still
-synchronous, and each analyzed track is still fully decoded into memory.
+Directory discovery remains synchronous. Recordings strictly longer than
+600 seconds now stay metadata-only during background scanning and import.
+Workers check unchanged-cache duration or TagLib header duration before decoding;
+unrecognized headers fall back to analysis but long background results are
+immediately released. Explicit `prioritizeAnalysis`/LOAD requests hydrate them
+through the existing verified analyzer, including requests arriving during a
+background header check. Exactly 600 seconds remains eligible for background
+loading. Deferred rows remain searchable/sortable with cached metadata, and
+`trackAt` returns null until their PCM is ready; `profileAt` remains a discovery
+hint. Deferred/reloaded rows count once toward scan progress. Ordinary short
+tracks still load in full; this change is not a general bounded audio cache.
+
+Reopening the same normalized library root uses an incremental path scan:
+existing rows, decoded TrackData, deferred long recordings, errors and in-flight
+requests remain intact; only unseen paths are inserted and queued. This emits
+row insertions instead of a model reset, preserving selection and pending LOAD.
+It does not automatically reanalyze replaced files or remove missing paths.
+Choosing a different root retains the generation-cancelled full replacement.
+
+`TrackLibrary::setAutoLoadingPaused(bool)` / `autoLoadingPaused()` control a
+GUI-thread session preference that starts paused before the first scan on every
+launch. Resume applies only to this session; the old persisted
+`library/autoLoadingPaused` value is ignored. The Library's
+**Pause auto loading** / **Resume auto loading**
+button follows `autoLoadingPausedChanged(bool)`. Pausing cooperatively cancels
+only background jobs at progress checkpoints and suspends queued scan/import
+work. Completed audio stays available and explicit LOAD/transition requests
+still dispatch. Per-job cancellation tokens suppress stale progress/results;
+cancelled rows requeue without failure or completion counts, including a LOAD
+that arrives during cancellation. Resume starts unfinished background work.
+No audio-thread controls or existing playback are changed by pausing.
+
+`TrackLibrary::clearLongAudioFromRam()` is a GUI-thread library-management API,
+returning cleared/in-use counts and bytes released. The Library's **Clear long
+audio from RAM** button calls it and reports the result. Only uniquely owned
+long TrackData buffers are released; any shared owner (including a stopped or
+playing deck, editor or worker) protects the object. PCM and overview capacity
+are released without a large copy. The same object becomes a metadata profile,
+preserving its exact grid, identity, cues and loops. Deferred rows do not reload
+until explicitly requested. No audio callback mutations, cache/catalog writes,
+recipe edits or audio-file deletions occur during eviction.
 
 Transition selection uses `TrackLibrary::profileAt` / `SongCatalog::assetProfile`
 to resolve already-catalogued endpoints before their PCM is ready. These cached
@@ -556,6 +710,26 @@ The inspector uses a persistent section selector, not an overflowing tab strip,
 with Tempo / Setup, Cues / Loops and All fields shortcuts. Initial State exposes
 incoming playback BPM/ratio directly; Cues / Loops exposes the selected start,
 end and calculated repeat length without horizontally scrolling the table.
+The toolbar and Cues / Loops `+ Loop…` entry points open one creation dialog:
+song, transition start, source IN, repeat length presets and transition duration.
+Source IN follows the transport trace by default (including cue jumps and
+earlier loops), with an explicit manual override. Scheduled creation adds the
+transition-owned definition and Loop Exit in one Undo command. Default Jump to
+Loop IN schedules Stop/press/Play/release at one beat: the stopped loop pad seeks
+exactly to IN and PLAY latches it. Explicit arm mode uses press/release without
+seeking a playing song; only stopped/held-preview decks receive PLAY. Trace
+positions expose preview state solely for this authoring decision. The dialog
+preflights format/slot/source bounds, explains existing transport interruptions
+and end extension, and offers definition-only creation. Cancel writes nothing;
+only the editor's normal Save persists the result. No permanent song setup changes.
+The Loop sequence inspector derives chronological stages from transport, including
+active bounds, armed approach, held preview and stopped state. Its at-time length
+and exit buttons append ordinary ControlBus timeline actions as one Undo edit.
+Add loop prevents unacknowledged same-deck replacement and rejects intervening
+transport actions; After last loop and Until next action supply safe boundaries.
+Generated exits sort before existing actions at the same beat so adjacent loops
+survive. Loop stages and conflict checks are editor projections, not serialized
+ownership of Loop Exit (which always affects the deck's current loop).
 Numbers in these controls, editable tables and YAML use shortest round-trippable
 decimals, retaining full double precision. `TransitionFieldsEditor` builds a searchable typed tree from
 `transitionDocumentFields`, the same structured root used by YAML serialization.
@@ -637,7 +811,9 @@ press/PLAY/release together on an inspector timing edit; raw editing remains
 available, sort preserves same-beat order/selection, and the group edit is one
 undo step. Outgoing setup position/playing/tempo are read-only derived values
 in Initial State; Transition details edits their authoritative controls.
-Drag snapping defaults Off; precise numeric fields step by 0.01 beat. Optional
+Drag snapping defaults Off in both the timeline and its selector; the timeline
+is explicitly initialized from the selector before the first interaction.
+Precise numeric fields step by 0.01 beat. Optional
 controller teaching hints collapse to keep the common inspector compact.
 During cue, loop-boundary, label, action or automation drags, a thin cyan
 center guide crosses both waveform lanes and the automation area. Its live
@@ -699,6 +875,15 @@ the previous FX settings and all four fractional stem levels. Switching modes,
 banks or overlapping FX pads also releases the held action. Reloading a track
 discards the old snapshot so a late release cannot overwrite the new deck's
 state. Without attached stems, the pad explains preparation and changes nothing.
+
+Clicking a populated NORMAL or TRANSITION CUSTOM loop pad while playing past
+its Loop OUT explicitly jumps to the exact saved Loop IN and continues looping.
+The UI emits the existing Stop / loop press / Play gesture through ControlBus,
+matching the editor's explicit loop-launch sequence; capture/replay therefore
+retains the jump without changing the meaning of old saved-loop arm events.
+Before or inside the loop, presses still arm without seeking. Stopped pads
+retain hold-to-preview / PLAY-latch behavior, and release after a playing jump
+does not stop transport. Permanent loop/cue metadata is unchanged.
 
 Every press/restoration action carries its pad input hint. The recorder retains
 these as discrete steps, including quick taps, and thins subsequent manual knob
@@ -801,10 +986,22 @@ Absent glides keep the previous constant-rate path. BACKGROUND HOLD exposes
 Glide pitch / To note / Over beats / Wait before; the piano roll draws flat,
 rising/falling, then flat guide segments. Positive delays additionally require
 `tone-play-glide-delay.v1` and preserve phase through both pitch boundaries.
-Isolated Preview hold includes the delay, full glide and two target-pitch beats
-(clipped to the hold end) instead of cutting it off at eight beats.
+Optional smooth easing (`tone-play-glide-curve.v1`) applies smoothstep in
+semitone space and draws the same curve in the piano roll. Hold target adjusts
+the total hold length explicitly. Isolated Preview hold plays the full authored
+hold, including its filter sweep, with filter coordinates translated to the
+hold's start rather than truncating the target hold.
 Validation, unknown-field retention, Undo and the same
 capability guard apply in desktop preview/Perform, export and the phone runtime.
+
+Optional `TonePlayFilter` (`tone-play-filter.v1`) inserts a stereo two-pole
+Butterworth high-pass/low-pass after the sampler's notes, held voice and effect
+returns. Cutoff follows a logarithmic transition-beat sweep, then stays at its
+target. Bypass is exact before the authored start, followed by a 240-sample wet
+ramp. Biquad coefficients update every 16 samples, independent of render block
+size; filter state is warmed before entry and reset on prepare. Preparation
+copies parameters off the audio callback; rendering allocates nothing and
+touches no deck filter state. Disabled/absent filters retain the old path.
 
 Optional `TonePlayEffects` (`tone-play-effects.v1`) sends only foreground notes
 to independent echo/reverb returns using DeckFx, leaving the direct sample
@@ -895,11 +1092,23 @@ drift: playback context and saved transition semantics remain authoritative.
 metadata-only asset profiles. Its QtConcurrent worker constructs its own
 ControlBus, AudioEngine and TransitionPlayer in the worker thread. Progress is
 queued back to the GUI; cancellation/destruction joins the worker safely.
-Only two assets and their needed stems are decoded at once. Song-catalog grids
-and identities are read, never re-analyzed or persisted. Asset SHA-256 and
+Only two assets and their needed stems are decoded at once. `readSetCatalog`
+reads catalog identities/bindings and prefers the effective saved cache BPM
+and beat-zero anchor when the cache path and nonempty asset SHA-256 match the
+catalog and both grid values are valid. Beat-editor saves update that cache
+before a later library load refreshes the catalog; CLI exports must not reuse
+the old catalog grid during that interval. Detector-only analysis fields are
+never substituted, and canonical arrangement offsets remain catalog-owned.
+Missing, unverified or malformed cache grids retain the catalog profile.
+These metadata reads never decode audio, re-analyze or persist user setup. Asset SHA-256 and
 decoded fingerprints must still match; changed/deleted queued recipes require
 an explicit reopen/re-add. No source transition, permanent cue or audio tag is
 written. Explicit stem preparation uses the existing cache workflow.
+
+Play-order rows display the authored transition name, with endpoint song titles
+in the tooltip (song-pair fallback only for unnamed legacy entries). The library
+puts the Transition column first. Long table labels elide in the middle so named
+attempt/version suffixes remain visible; full names remain available on hover.
 
 `SetRenderer` resolves chained endpoints to shared assets and disconnected
 outgoing endpoints to extra assets. The plan exposes outgoing/incoming track
@@ -1006,18 +1215,40 @@ audio or UI tick.
 
 `AudioEngine::acquireLiveProgram` replaces MASTER with the live graph while the
 original graph feeds the preparation output. A headphone connection is optional:
-`switchPreparationOutput` selects a separate named stereo device, automatic
-FLX4 PHONES 3/4 (empty preference), or muted (`__muted__`). Settings and Live
-Queue persist this preference; losing the preparation device never redirects
-it to MASTER. Editor preview uses the preparation route while live decks
-continue. Audio source lifetime gates drain readers before detach/destruction;
+`switchPreparationOutput` selects a named stereo device, automatic FLX4 PHONES
+3/4 (empty preference; otherwise muted), muted (`__muted__`), or explicitly
+shared main output (`__master__`, which follows main-device changes). Selecting
+the same named device as the current main output also enables sharing.
+`preparationSharesMaster()` reports that routing choice. Shared mode sums live
+and preparation/editor audio in the single primary callback, with bounded
+samples, no second device stream and no doubled preparation signal when live
+routing is absent. The logical live-program recording tap stays before this
+physical-output sum, preserving recordings without audition audio. Settings,
+the queue selector and status banner warn that both workspaces are audible;
+pause the live queue to audition preparation by itself. Editor status names
+the actual route instead of always claiming headphones. The preparation test
+tone follows the selected route, including shared main, but stays out of the
+recording tap. Settings and Live Queue persist this preference; losing a
+separate preparation device never implicitly redirects it to MASTER.
+The selected preparation output receives the full, post-fader preparation mix
+whenever neither channel headphone CUE is selected, **independently of whether
+Live Queue has acquired MASTER**. Channel CUE still overrides this with the
+existing pre-fader CUE/master monitor mix. Editor preview likewise feeds the
+preparation route with or without live routing; the secondary device consumes
+the same bounded ring and never advances either deck a second time. With no
+live program, ordinary MASTER playback/recording and MASTER editor audition
+remain available as before; selecting a preparation output does not mute MASTER.
+Muted/unavailable preparation never changes that MASTER ownership, and the
+existing explicit-return guard still prevents prep leaking into a live program.
+Audio source lifetime gates drain readers before detach/destruction;
 the callback introduces no locks or allocations. Pause, stop, EOF and errors
 retain routing until explicit return; return requires stopped preparation and
 no editor preview. Shutdown drains the output before destroying the live graph.
 
 The planner adds transitions by double-click or drag and reorders with an
-internal mouse drag/insertion line. Selecting X→Y ranks Y→* suggestions first,
-then *→Y, then unrelated entries, with alphabetical order inside each group.
+internal mouse drag/insertion line. Selecting X→Y ranks Y→*, *→X, X→*, *→Y,
+then unrelated entries, with alphabetical order inside each group. Overlapping
+matches appear once in their earliest group; the focused row anchors suggestions.
 Suggestion matching compares all recording-identity aliases, so an older
 gvfp1-only endpoint still matches a newer endpoint carrying that same gvfp1
 plus a structural fingerprint. Titles alone do not join conflicting identities.
@@ -1027,6 +1258,23 @@ Upcoming entries can be replaced, removed or reordered while playing, with
 validation before committing to the live session. Only completed/in-flight
 transitions are protected during automatic playback. Starting at a later song
 checks its remaining suffix, so earlier missing stems do not block it.
+Shift/Cmd/Ctrl selection supports ordered group dragging, removal and clipboard
+cut/copy/paste. Paste inserts after the last selected row (or appends with no
+selection), respecting the live prefix and 200-entry limit. Clipboard recipes
+are immutable window-local snapshots identified by a custom system-clipboard
+token; rejected cuts preserve both the prior clipboard and queue. Shortcuts
+belong to the queue, leaving normal text-field editing intact.
+The independent **Search live queue** field filters by authored transition name
+or either song title, case-insensitively, and shows matching/total counts.
+Filtering only hides rows; the full request, export and live play order stay
+intact. Hidden selections are cleared and excluded from cut/copy/remove/drag;
+all visible actions retain their original queue indices. Filtering survives
+queue refreshes and edits. Play selected falls back to the first visible row;
+with no matches it reports that and does not interrupt an already-running set.
+Red repeated-song text and row labels count separate song occurrences, joining
+the incoming/outgoing sides of a normal handoff. Restart joins count another
+play. Recording-identity aliases are grouped transitively; title collisions
+alone do not count. Warnings are advisory and never block intentional repeats.
 Right-click offers either song endpoint, direct transition start, or replacement
 with the selected available transition. The main workspace owns pause, stop
 and manual takeover; closing the planner leaves playback running.

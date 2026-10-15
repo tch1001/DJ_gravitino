@@ -6,6 +6,7 @@
 
 #include "TrackLibrary.h"
 #include "SongCatalog.h"
+#include "AudioAlignment.h"
 #include "LibraryAnalysisInternal.h"
 #include "../analysis/AnalysisInternal.h"
 #include "../analysis/BeatGridEditor.h"
@@ -23,9 +24,12 @@
 #include <QPointer>
 #include <QRegularExpression>
 #include <QSaveFile>
+#include <QSet>
 #include <QThreadPool>
 #include <QUuid>
 #include <QtConcurrent/QtConcurrent>
+#include <taglib/fileref.h>
+#include <taglib/tag.h>
 #include <sys/stat.h>
 #include <cstdio>
 
@@ -52,8 +56,11 @@ struct Row {
     QString      status = QStringLiteral("Queued");
     double progress = 0.0;
     bool active = false;
+    bool deferred = false;
+    bool requested = false;
     QString error;
     TrackDataPtr profile;
+    std::shared_ptr<std::atomic_bool> cancelJob;
 };
 
 struct LibState {
@@ -67,6 +74,9 @@ struct LibState {
     int analyzed = 0;               // GUI thread only
     int generation = 0;             // invalidates in-flight workers on rescan
     int active = 0;
+    // Resume is session-only: every launch should be ready for a quick LOAD
+    // without eagerly decoding the whole library, even after a prior resume.
+    bool autoLoadingPaused = true;
     std::deque<int> pending;
     std::deque<int> urgent;
     std::shared_ptr<std::atomic_bool> cancelled =
@@ -446,6 +456,37 @@ TrackDataPtr analyzeWithCache(const QString& path, QString* error,
     return t;
 }
 
+// Header/cache metadata only: never decode a long recording just to discover
+// that it should not be loaded. Playback still uses the verified analyzer.
+TrackDataPtr longAudioProfile(const QString& path, const TrackDataPtr& known)
+{
+    const auto cache=readCacheObject(path);
+    double duration=cacheMatchesFile(cache,QFileInfo(path).lastModified().toMSecsSinceEpoch())
+        ? cache.value("durationSec").toDouble() : 0.0;
+    if(duration<=0) {
+        const TagLib::FileRef file(path.toUtf8().constData(),true,TagLib::AudioProperties::Accurate);
+        if(!file.isNull() && file.audioProperties())
+            duration=file.audioProperties()->lengthInMilliseconds()/1000.0;
+    }
+    if(duration<=0 && known) duration=known->durationSec;
+    if(!std::isfinite(duration) || duration<=TrackLibrary::longAudioSeconds) return {};
+    auto profile=known ? std::make_shared<TrackData>(*known) : std::make_shared<TrackData>();
+    profile->filePath=path; profile->durationSec=duration;
+    if(profile->title.isEmpty())
+        detail::readTags(path,profile->title,profile->artist,profile->album,profile->isrc,profile->musicBrainzRecording);
+    return profile;
+}
+
+quint64 releaseAudio(TrackData& track)
+{
+    quint64 bytes=0;
+    for(auto* buffer:{&track.pcm,&track.overviewPeaks,&track.overviewLow,&track.overviewMid,&track.overviewHigh}) {
+        bytes+=buffer->capacity()*sizeof(float);
+        std::vector<float>().swap(*buffer);
+    }
+    return bytes;
+}
+
 QString formatDuration(double sec)
 {
     const int s = (int)std::lround(sec);
@@ -498,7 +539,9 @@ void TrackLibrary::scanFolder(const QString& dirIn)
     auto st = state(this);
     const QString dirPath = dirIn.isEmpty() ? QDir::homePath() + QStringLiteral("/Music")
                                             : dirIn;
-    st->root = QDir::cleanPath(QFileInfo(dirPath).absoluteFilePath());
+    const QString root = QDir::cleanPath(QFileInfo(dirPath).absoluteFilePath());
+    const bool sameRoot = st->root == root;
+    st->root = root;
     refreshFolders();
     // Recursive scan, skipping hidden directories.
     QStringList files;
@@ -512,7 +555,33 @@ void TrackLibrary::scanFolder(const QString& dirIn)
         const QString p = it.next();
         if (!p.contains(QStringLiteral("/."))) files << p;
     }
+    // Explicitly aligned encodes may live in Downloads or on another volume.
+    // Retain those bindings across launch without scanning unrelated catalogs.
+    files.append(st->catalog.alignedAssetsForRoot(root));
+    files.removeDuplicates();
     files.sort();
+
+    if (sameRoot) {
+        QSet<QString> known;
+        for (const auto& row : st->rows) known.insert(row.path);
+        files.removeIf([&](const QString& path) { return known.contains(path); });
+        if (!files.isEmpty()) {
+            const int first = int(st->rows.size());
+            beginInsertRows({}, first, first + files.size() - 1);
+            for (const auto& path : files) {
+                st->pending.push_back(int(st->rows.size()));
+                st->rows.push_back(Row{path});
+                auto& row = st->rows.back();
+                row.profile = st->catalog.assetProfile(path);
+                if (st->autoLoadingPaused) row.status = tr("Auto loading paused");
+            }
+            st->total = int(st->rows.size());
+            endInsertRows();
+        }
+        emit scanProgress(st->analyzed, st->total);
+        dispatchAnalysis();
+        return;
+    }
 
     st->cancelled->store(true);
     st->cancelled = std::make_shared<std::atomic_bool>(false);
@@ -527,6 +596,7 @@ void TrackLibrary::scanFolder(const QString& dirIn)
         st->pending.push_back(static_cast<int>(st->rows.size()));
         st->rows.push_back(Row{f});
         st->rows.back().profile = st->catalog.assetProfile(f);
+        if (st->autoLoadingPaused) st->rows.back().status = tr("Auto loading paused");
     }
     st->total = (int)files.size();
     st->analyzed = 0;
@@ -558,7 +628,8 @@ int TrackLibrary::addAudioFiles(const QStringList& paths,QStringList* errors)
     for(const auto& path:added) {
         const int row=int(st->rows.size());
         st->rows.push_back(Row{path}); st->rows.back().profile=st->catalog.assetProfile(path);
-        st->rows.back().status=tr("Queued · priority"); st->urgent.push_back(row);
+        st->rows.back().status=st->autoLoadingPaused ? tr("Auto loading paused") : tr("Queued · priority");
+        st->urgent.push_back(row);
     }
     st->total=int(st->rows.size());
     endInsertRows(); emit scanProgress(st->analyzed,st->total); dispatchAnalysis();
@@ -570,9 +641,11 @@ bool TrackLibrary::prioritizeAnalysis(int row)
     auto st = state(this);
     if (row < 0 || row >= static_cast<int>(st->rows.size())) return false;
     auto& item = st->rows[row];
+    item.requested = true;
     if (item.track || item.active) return true;
-    if (!item.error.isEmpty()) {
+    if (!item.error.isEmpty() || item.deferred) {
         --st->analyzed;
+        item.deferred = false;
         item.error.clear();
         item.progress = 0;
         emit scanProgress(st->analyzed, st->total);
@@ -586,19 +659,49 @@ bool TrackLibrary::prioritizeAnalysis(int row)
     return true;
 }
 
+bool TrackLibrary::autoLoadingPaused() const
+{
+    return state(this)->autoLoadingPaused;
+}
+
+void TrackLibrary::setAutoLoadingPaused(bool paused)
+{
+    const auto st = state(this);
+    if (st->autoLoadingPaused == paused) return;
+    st->autoLoadingPaused = paused;
+    for (int i = 0; i < int(st->rows.size()); ++i) {
+        auto& row = st->rows[i];
+        if (row.requested || row.track || row.deferred || !row.error.isEmpty()) continue;
+        if (paused && row.active) row.cancelJob->store(true);
+        row.status = paused ? tr("Auto loading paused") : tr("Queued");
+        emit dataChanged(index(i, ColStatus), index(i, ColStatus));
+    }
+    emit autoLoadingPausedChanged(paused);
+    dispatchAnalysis();
+}
+
 void TrackLibrary::dispatchAnalysis()
 {
     auto st = state(this);
     QPointer<TrackLibrary> self(this);
     // Three background jobs cannot occupy the interactive fourth slot.
     // Never submit the whole library to QThreadPool's opaque FIFO.
-    while (st->active < 4 && (!st->urgent.empty() ||
-                            (st->active < 3 && !st->pending.empty()))) {
-        auto& queue = st->urgent.empty() ? st->pending : st->urgent;
-        const int i = queue.front();
-        queue.pop_front();
+    while (st->active < 4) {
+        auto urgent = std::find_if(st->urgent.begin(), st->urgent.end(), [&](int row) {
+            return !st->autoLoadingPaused || st->rows[row].requested;
+        });
+        int i;
+        if (urgent != st->urgent.end()) {
+            i = *urgent;
+            st->urgent.erase(urgent);
+        } else if (!st->autoLoadingPaused && st->active < 3 && !st->pending.empty()) {
+            i = st->pending.front();
+            st->pending.pop_front();
+        } else break;
         const int gen = st->generation;
         const auto cancelled = st->cancelled;
+        const auto cancelJob = std::make_shared<std::atomic_bool>(false);
+        st->rows[i].cancelJob = cancelJob;
         st->rows[i].active = true;
         st->rows[i].status = tr("Starting");
         ++st->active;
@@ -606,20 +709,24 @@ void TrackLibrary::dispatchAnalysis()
         const QString path = st->rows[(size_t)i].path;
         ++st->analyzingPaths[path];
         const auto analyzer = st->analyzer ? st->analyzer : analyzeWithCache;
-        auto task = [st, self, gen, i, path, cancelled, analyzer] {
+        const bool requested=st->rows[i].requested;
+        const auto profile=st->rows[i].profile;
+        auto task = [st, self, gen, i, path, cancelled, cancelJob, analyzer, requested, profile] {
             QString err;
             TrackDataPtr t;
+            TrackDataPtr deferred;
             struct Cancelled {};
             QElapsedTimer throttle;
             throttle.start();
             QString lastStage;
             const auto progress = [&](double fraction, const QString& stage) {
-                if (cancelled->load()) throw Cancelled{};
+                if (cancelled->load() || cancelJob->load()) throw Cancelled{};
                 if (stage == lastStage && throttle.elapsed() < 100) return;
                 lastStage = stage;
                 throttle.restart();
-                QMetaObject::invokeMethod(self, [st, self, gen, i, fraction, stage] {
-                    if (!self || gen != st->generation || !st->rows[i].active) return;
+                QMetaObject::invokeMethod(self, [st, self, gen, i, fraction, stage, cancelJob] {
+                    if (!self || gen != st->generation || cancelJob->load() ||
+                        !st->rows[i].active || st->rows[i].cancelJob != cancelJob) return;
                     auto& row = st->rows[i];
                     if (std::isfinite(fraction))
                         row.progress = std::max(row.progress, std::clamp(fraction, 0.0, .99));
@@ -629,7 +736,13 @@ void TrackLibrary::dispatchAnalysis()
             };
             try {
                 progress(0, QStringLiteral("Starting"));
-                t = analyzer(path, &err, progress);
+                if(!requested) deferred=longAudioProfile(path,profile);
+                if(!deferred) t = analyzer(path, &err, progress);
+                // Some damaged/unsupported headers cannot supply a duration.
+                // Never retain long background results even in that fallback.
+                if(t && !requested && t->durationSec>longAudioSeconds) {
+                    releaseAudio(*t); deferred=std::move(t);
+                }
             } catch (const Cancelled&) {
             } catch (const std::exception& exception) {
                 err = QString::fromUtf8(exception.what());
@@ -638,7 +751,7 @@ void TrackLibrary::dispatchAnalysis()
             }
             TrackLibrary* obj = self.data();
             if (!obj) return;
-            QMetaObject::invokeMethod(obj, [st, self, gen, i, path, t, err] {
+            QMetaObject::invokeMethod(obj, [st, self, gen, i, path, t, err, deferred, cancelJob] {
                 TrackLibrary* m = self.data();
                 --st->active;
                 if (--st->analyzingPaths[path] == 0) st->analyzingPaths.remove(path);
@@ -647,12 +760,40 @@ void TrackLibrary::dispatchAnalysis()
                     m->dispatchAnalysis();
                     return;
                 }
+                auto& row = st->rows[i];
+                row.cancelJob.reset();
+                if (cancelJob->load()) {
+                    row.active = false;
+                    row.progress = 0;
+                    row.status = st->autoLoadingPaused && !row.requested
+                        ? tr("Auto loading paused") : tr("Queued");
+                    // A LOAD may arrive after pause has cancelled this job.
+                    // Retry it explicitly instead of emitting a false failure.
+                    if (row.requested) st->urgent.push_front(i);
+                    else st->pending.push_back(i);
+                    emit m->dataChanged(m->index(i, ColStatus), m->index(i, ColStatus));
+                    m->dispatchAnalysis();
+                    return;
+                }
                 if (t) {
                     t->songId = st->catalog.registerAsset(*t);
                     t->canonicalBeatOffset =
                         st->catalog.canonicalBeatOffsetForAsset(t->filePath);
+                    t->isAlignedReplacement = st->catalog.isAlignedReplacement(t->filePath);
                 }
-                auto& row = st->rows[i];
+                if(deferred) {
+                    row.profile=deferred; row.active=false;
+                    if(row.requested) {
+                        // A Load click can arrive while the header probe runs.
+                        st->urgent.push_front(i); m->dispatchAnalysis(); return;
+                    }
+                    row.deferred=true; row.progress=1.0;
+                    row.status=tr("Long audio · not loaded (>10 min)");
+                    ++st->analyzed;
+                    emit m->dataChanged(m->index(i,0),m->index(i,ColCount-1));
+                    emit m->scanProgress(st->analyzed,st->total);
+                    m->dispatchAnalysis(); return;
+                }
                 row.track = t;
                 row.active = false;
                 row.progress = t ? 1.0 : row.progress;
@@ -672,6 +813,25 @@ void TrackLibrary::dispatchAnalysis()
 int TrackLibrary::trackCount() const
 {
     return (int)state(this)->rows.size();
+}
+
+TrackLibrary::ClearLongAudioResult TrackLibrary::clearLongAudioFromRam()
+{
+    const auto st=state(this);
+    ClearLongAudioResult result;
+    for(int i=0;i<int(st->rows.size());++i) {
+        auto& row=st->rows[i];
+        if(row.active && row.profile && row.profile->durationSec>longAudioSeconds) { ++result.inUse; continue; }
+        if(!row.track || row.track->durationSec<=longAudioSeconds) continue;
+        if(row.active || row.track.use_count()!=1) { ++result.inUse; continue; }
+        // Unique ownership guarantees no deck/editor/audio callback can read
+        // these vectors. Keep the exact verified metadata for discovery.
+        result.bytesFreed+=releaseAudio(*row.track); ++result.cleared;
+        row.profile=std::move(row.track); row.deferred=true; row.requested=false;
+        row.status=tr("Long audio · not loaded (>10 min)");
+        emit dataChanged(index(i,0),index(i,ColCount-1));
+    }
+    return result;
 }
 
 TrackDataPtr TrackLibrary::trackAt(int row) const
@@ -698,7 +858,7 @@ QString TrackLibrary::pathAt(int row) const
 
 QStringList TrackLibrary::compatibleAssetPaths(int row) const
 {
-    const TrackDataPtr track = trackAt(row);
+    const TrackDataPtr track = profileAt(row);
     return track ? state(this)->catalog.assetsForSong(track->songId)
                  : QStringList{};
 }
@@ -706,7 +866,7 @@ QStringList TrackLibrary::compatibleAssetPaths(int row) const
 std::vector<CatalogTransitionLink>
 TrackLibrary::transitionsForTrack(int row) const
 {
-    const TrackDataPtr track = trackAt(row);
+    const TrackDataPtr track = profileAt(row);
     return track ? state(this)->catalog.transitionsForSong(track->songId)
                  : std::vector<CatalogTransitionLink>{};
 }
@@ -990,6 +1150,93 @@ bool TrackLibrary::relocate(const QMap<QString, QString>& files,
     return true;
 }
 
+bool TrackLibrary::alignReplacement(const QString& referencePath, const QString& replacementPath,
+                                    double referenceSeconds, double replacementSeconds,
+                                    const TransitionStore& transitions, QString* error)
+{
+    const auto fail = [error](const QString& message) {
+        if (error) *error = message;
+        return false;
+    };
+    auto st = state(this);
+    TrackDataPtr reference, replacement;
+    int targetRow = -1;
+    for (int row = 0; row < int(st->rows.size()); ++row) {
+        if (st->rows[row].path == referencePath) reference = st->rows[row].track;
+        if (st->rows[row].path == replacementPath) { replacement = st->rows[row].track; targetRow = row; }
+    }
+    if (!reference || !replacement) return fail(tr("Wait for both songs to be Ready before saving alignment."));
+    if (referencePath == replacementPath ||
+        QFileInfo(referencePath).canonicalFilePath() == QFileInfo(replacementPath).canonicalFilePath())
+        return fail(tr("Keep the replacement under a different filename. The original is never overwritten."));
+    AudioAlignment alignment;
+    if (!calculateAudioAlignment(*reference, *replacement, referenceSeconds, replacementSeconds,
+                                  &alignment, error)) return false;
+    if (!validateAudioAlignmentCoverage(audioAlignmentCoverage(*reference, transitions),
+                                         alignment, replacement->durationSec, error)) return false;
+    // Fail closed for changed audio, even if its timestamp was retained.
+    for (const auto& track : {reference, replacement})
+        if (track->assetSha256.isEmpty() || detail::assetFileHash(track->filePath) != track->assetSha256)
+            return fail(tr("Audio changed on disk. Reload both files before aligning; no saved setup was changed."));
+    if (!st->catalog.validateRelocation({}, error)) return false;
+    for (const auto& track : {reference, replacement}) {
+        const auto saved = readCacheObject(track->filePath);
+        if (!saved.value("bpm").isDouble() || !saved.value("firstBeatSec").isDouble() ||
+            saved.value("bpm").toDouble() != track->bpm ||
+            saved.value("firstBeatSec").toDouble() != track->firstBeatSec ||
+            st->catalog.canonicalBeatOffsetForAsset(track->filePath) != track->canonicalBeatOffset)
+            return fail(tr("A song's saved beat grid changed since it was loaded. Reload it before aligning; the newer grid was kept unchanged."));
+    }
+    std::vector<CatalogTransitionLink> endpoints;
+    for (const auto& file : transitions.all()) {
+        for (const bool outgoing : {true, false}) {
+            const bool targetMatch = transitions.matchesEndpoint(file, outgoing, *replacement);
+            const bool referenceMatch = transitions.matchesEndpoint(file, outgoing, *reference);
+            if (targetMatch && !referenceMatch)
+                return fail(tr("The replacement is already used by another song's transition (%1). Use a separate file to preserve it.").arg(file.name));
+            if (referenceMatch && file.sourceFormat == TransitionSourceFormat::PortableYaml)
+                endpoints.push_back({file.id, file.filePath, outgoing});
+            // Legacy coordinates are asset-local, so never extend their binding
+            // to an offset asset. Users can use an existing portable conversion.
+        }
+    }
+    const QString cachePath = cacheFileFor(replacementPath);
+    QFile oldCache(cachePath);
+    if (!oldCache.open(QIODevice::ReadOnly))
+        return fail(tr("The replacement needs a saved analysis cache. Reload it before alignment."));
+    const auto before = oldCache.readAll();
+    oldCache.close();
+    const auto document = QJsonDocument::fromJson(before);
+    if (!document.isObject()) return fail(tr("The replacement's saved setup is unreadable; it was kept unchanged."));
+    const auto expected = document.object();
+    // Preserve newer cue edits on disk instead of resurrecting a stale track.
+    TrackData corrected;
+    corrected.bpm = alignment.bpm;
+    corrected.firstBeatSec = alignment.firstBeatSeconds;
+    TrackData savedPerformance;
+    loadPerformanceState(expected, savedPerformance);
+    const auto mtime = QFileInfo(replacementPath).lastModified().toMSecsSinceEpoch();
+    if (!writeCache(*replacement, mtime, error, &corrected, &savedPerformance, &expected)) return false;
+    if (!st->catalog.alignReplacement(*reference, *replacement, alignment, endpoints, error)) {
+        // The catalog save is atomic. Restore the replacement cache if the
+        // second file cannot commit; writeCache also kept a permanent backup.
+        QSaveFile restore(cachePath);
+        if (!restore.open(QIODevice::WriteOnly) || restore.write(before) != before.size() || !restore.commit())
+            if (error) *error += tr(" The replacement cache could not be restored; close Gravitino and recover its prior setup from %1/preserved.").arg(cacheDirPath());
+        return false;
+    }
+    replacement->bpm = alignment.bpm;
+    replacement->firstBeatSec = alignment.firstBeatSeconds;
+    replacement->beatGridSource = QStringLiteral("user");
+    replacement->canonicalBeatOffset = alignment.canonicalBeatOffset;
+    replacement->isAlignedReplacement = true;
+    replacement->songId = st->catalog.songIdForAsset(referencePath);
+    loadPerformanceState(expected, *replacement);
+    emit dataChanged(index(targetRow, 0), index(targetRow, ColCount - 1));
+    rebuildTransitionGraph(transitions);
+    return true;
+}
+
 bool TrackLibrary::persistBeatGrid(const TrackData& corrected, QString* error)
 {
     if (error)
@@ -1107,8 +1354,9 @@ QVariant TrackLibrary::data(const QModelIndex& idx, int role) const
     if (!idx.isValid() || idx.row() < 0 || idx.row() >= (int)st->rows.size())
         return {};
     const Row& r = st->rows[(size_t)idx.row()];
+    const auto& display=r.track ? r.track : r.profile;
 
-    if (role == AnalysisProgressRole) return r.progress;
+    if (role == AnalysisProgressRole) return r.deferred ? QVariant() : QVariant(r.progress);
     if (role == AnalysisActiveRole) return r.active;
     if (role == AnalysisErrorRole) return r.error;
     if (role == Qt::ToolTipRole)
@@ -1125,19 +1373,19 @@ QVariant TrackLibrary::data(const QModelIndex& idx, int role) const
     if (role == Qt::UserRole) {
         switch (idx.column()) {
         case ColTitle:
-            return r.track && !r.track->title.isEmpty()
-                       ? r.track->title
+            return display && !display->title.isEmpty()
+                       ? display->title
                        : QFileInfo(r.path).completeBaseName();
         case ColArtist:
-            return r.track ? r.track->artist : QString();
+            return display ? display->artist : QString();
         case ColBpm:
-            return (r.track && r.track->bpm > 0.0)
-                       ? QVariant(r.track->bpm) : QVariant();
+            return (display && display->bpm > 0.0)
+                       ? QVariant(display->bpm) : QVariant();
         case ColKey:
             return naturalKeySortValue(
-                r.track ? r.track->camelotKey : QString());
+                display ? display->camelotKey : QString());
         case ColDuration:
-            return r.track ? QVariant(r.track->durationSec) : QVariant();
+            return display ? QVariant(display->durationSec) : QVariant();
         case ColStatus:
             return r.status;
         }
@@ -1146,18 +1394,18 @@ QVariant TrackLibrary::data(const QModelIndex& idx, int role) const
 
     switch (idx.column()) {
     case ColTitle:
-        return r.track && !r.track->title.isEmpty()
-                   ? r.track->title
+        return display && !display->title.isEmpty()
+                   ? display->title
                    : QFileInfo(r.path).completeBaseName();
     case ColArtist:
-        return r.track ? r.track->artist : QString();
+        return display ? display->artist : QString();
     case ColBpm:
-        return (r.track && r.track->bpm > 0.0) ? QString::number(r.track->bpm, 'f', 1)
+        return (display && display->bpm > 0.0) ? QString::number(display->bpm, 'f', 1)
                                                : QString();
     case ColKey:
-        return r.track ? r.track->camelotKey : QString();
+        return display ? display->camelotKey : QString();
     case ColDuration:
-        return r.track ? formatDuration(r.track->durationSec) : QString();
+        return display ? formatDuration(display->durationSec) : QString();
     case ColStatus:
         return r.progress >= 1.0 ? r.status
             : QStringLiteral("%1 · %2%").arg(r.status).arg(qRound(r.progress * 100));

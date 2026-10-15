@@ -12,6 +12,7 @@
 #include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QInputDialog>
+#include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMenu>
@@ -24,7 +25,9 @@
 #include <QSlider>
 #include <QStyle>
 #include <QTimer>
+#include <QToolTip>
 #include <QVBoxLayout>
+#include <QWheelEvent>
 
 #include <algorithm>
 #include <cmath>
@@ -366,6 +369,8 @@ JogWheelWidget::JogWheelWidget(int deckIndex, ControlBus* bus,
     setCursor(Qt::SizeFDiagCursor);
     setToolTip(tr("Fine-adjust platter — drag toward bottom-left to move "
                   "forward or top-right to move backward (0.2 ms per pixel). "
+                  "Scroll down/right to move forward, up/left to move backward "
+                  "(10 ms per wheel notch; trackpad: 0.2 ms per pixel). "
                   "During playback the adjustment is smoothed without pausing."));
 }
 
@@ -504,6 +509,24 @@ void JogWheelWidget::mouseReleaseEvent(QMouseEvent* event)
     event->accept();
 }
 
+void JogWheelWidget::wheelEvent(QWheelEvent* event)
+{
+    if (!trackAvailable_ || !isEnabled()) {
+        event->ignore();
+        return;
+    }
+    const bool pixels = !event->pixelDelta().isNull();
+    const QPoint delta = pixels ? event->pixelDelta() : event->angleDelta();
+    // Follow the dominant axis so diagonal trackpad gestures cannot cancel
+    // themselves. Fractional/high-resolution wheel input is not rounded away.
+    const double forward = std::abs(delta.y()) >= std::abs(delta.x())
+        ? -double(delta.y()) : double(delta.x());
+    if (forward == 0) { event->ignore(); return; }
+    dispatch(ControlId::PlatterScratch,
+        forward * (pixels ? kMousePlatterTicksPerPixel : 1.0 / 120.0));
+    event->accept();
+}
+
 // ------------------------------------------------------------------ DeckWidget
 
 DeckWidget::DeckWidget(int deckIndex, ControlBus* bus, AudioEngine* engine,
@@ -554,14 +577,30 @@ DeckWidget::DeckWidget(int deckIndex, ControlBus* bus, AudioEngine* engine,
     artistLabel_ = new QLabel(QString());
     artistLabel_->setStyleSheet(
         QStringLiteral("color:%1;").arg(themeDimText().name()));
-    bpmLabel_ = new QLabel(tr("BPM —"));
+    bpmLabel_ = new QLabel(tr("BPM"));
+    bpmLabel_->setObjectName(QStringLiteral("deck%1OriginalBpm").arg(deckIndex_));
+    bpmEdit_ = new QLineEdit(this);
+    bpmEdit_->setObjectName(QStringLiteral("deck%1BpmEdit").arg(deckIndex_));
+    bpmEdit_->setAccessibleName(tr("Deck %1 playback BPM")
+                                   .arg(deckIndex_ == 0 ? "A" : "B"));
+    bpmEdit_->setPlaceholderText(QStringLiteral("—"));
+    bpmEdit_->setAlignment(Qt::AlignRight);
+    bpmEdit_->setFixedWidth(104);
+    bpmEdit_->setMaxLength(24);
+    bpmEdit_->setStyleSheet(QStringLiteral("QLineEdit { padding:2px 5px; font-weight:bold; }"));
+    bpmEdit_->installEventFilter(this);
+    connect(bpmEdit_, &QLineEdit::editingFinished, this, &DeckWidget::applyTypedBpm);
+    auto* bpmRow = new QHBoxLayout;
+    bpmRow->setSpacing(4);
+    bpmRow->addWidget(bpmLabel_);
+    bpmRow->addWidget(bpmEdit_);
     timeLabel_ = new QLabel(tr("0:00.0 / -0:00.0"));
     timeLabel_->setStyleSheet("font-family:monospace;");
 
     auto* info = new QGridLayout;
     info->setContentsMargins(0, 0, 0, 0);
     info->addWidget(titleLabel_, 0, 0);
-    info->addWidget(bpmLabel_, 0, 1, Qt::AlignRight);
+    info->addLayout(bpmRow, 0, 1, Qt::AlignRight);
     info->addWidget(artistLabel_, 1, 0);
     info->addWidget(timeLabel_, 1, 1, Qt::AlignRight);
     mainCol->addLayout(info);
@@ -572,6 +611,7 @@ DeckWidget::DeckWidget(int deckIndex, ControlBus* bus, AudioEngine* engine,
     playBtn_->setObjectName(
         QStringLiteral("deck%1PlayButton").arg(deckIndex_));
     playBtn_->setCheckable(true);
+    playBtn_->setToolTip(tr("Play/pause. Keyboard in the main deck view: %1").arg(deckIndex_==0?"S":"K"));
     cueBtn_ = new FitPushButton(tr("CUE")); // hold-to-preview: NOT checkable
     syncBtn_ = new FitPushButton(tr("BEAT SYNC"));
     syncBtn_->setObjectName(QStringLiteral("deck%1BeatSyncButton").arg(deckIndex_));
@@ -877,6 +917,9 @@ DeckWidget::DeckWidget(int deckIndex, ControlBus* bus, AudioEngine* engine,
         auto* b = mkLoopBtn(jumpRow, QString::fromUtf8(j.text),
                             tr("Beat jump %1 beats").arg(j.beats));
         const double beats = j.beats;
+        if (std::abs(beats)==8)
+            b->setToolTip(b->toolTip()+tr(" · Keyboard in the main deck view: %1")
+                .arg(deckIndex_==0?(beats<0?"A":"D"):(beats<0?"J":"L")));
         connect(b, &QPushButton::pressed, this,
                 [this, beats] { dispatch(ControlId::BeatJump, beats); });
     }
@@ -1555,7 +1598,7 @@ void DeckWidget::syncPerformancePadUi()
             if (color.isEmpty() && set) color = hotCueColor(pad).name();
             tooltip = set
                 ? (savedLoop
-                    ? tr("Temporary transition loop %1 — hold to preview; drag to PLAY to continue. Permanent track loops are unchanged")
+                    ? tr("Temporary transition loop %1 — while playing, arm ahead or jump back if already past Loop OUT; while stopped, hold to preview and drag to PLAY to continue. Permanent track loops are unchanged")
                           .arg(pad + 1)
                     : tr("Temporary transition cue %1 — hold to preview; drag to PLAY to continue. Permanent track cues are unchanged")
                           .arg(pad + 1))
@@ -1620,7 +1663,7 @@ void DeckWidget::syncPerformancePadUi()
                 button->setText(slot->label.isEmpty()
                     ? tr("L%1").arg(pad + 1) : slot->label.left(8));
                 tooltip = tr("Hold captured loop %1 (%2–%3 s) to preview; "
-                             "press PLAY while held to continue. Use LOOP EXIT to leave it. "
+                             "press PLAY while held to continue. While playing, arm ahead or jump back if already past Loop OUT. Use LOOP EXIT to leave it. "
                              "Right-click to rename, replace, or clear")
                               .arg(pad + 1)
                               .arg(slot->startSec, 0, 'f', 2)
@@ -1638,7 +1681,7 @@ void DeckWidget::syncPerformancePadUi()
                 button->setText(slot->label.isEmpty()
                     ? tr("L%1").arg(pad + 1) : slot->label.left(8));
                 tooltip = tr("Hold captured loop %1 (%2–%3 s) to preview; press PLAY "
-                             "while held to continue. Use LOOP EXIT to leave it. "
+                             "while held to continue. While playing, arm ahead or jump back if already past Loop OUT. Use LOOP EXIT to leave it. "
                              "Right-click to edit the CUSTOM assignment")
                               .arg(pad + 1)
                               .arg(slot->startSec, 0, 'f', 2)
@@ -1746,7 +1789,19 @@ void DeckWidget::handlePerformancePad(int pad, bool pressed)
         dispatchPerformancePadGesture(padMode_, pad);
         const auto id = static_cast<ControlId>(
             static_cast<int>(ControlId::TransitionCue1) + pad);
+        const Deck& deck = engine_->deck(deckIndex_);
+        const double loopEnd = temporaryTransitionLoopEndSecs_[pad];
+        const bool jumpBack = deck.playing.load() && !deck.previewActive() &&
+            std::isfinite(loopEnd) && loopEnd > temporaryTransitionCueSecs_[pad] &&
+            deck.positionSec() >= loopEnd;
+        // Use the editor's explicit Stop/pad/Play launch gesture so the
+        // recorder and replay preserve the jump without changing old recipes.
+        if (jumpBack) dispatch(ControlId::Stop);
         dispatch(id, 1.0);
+        if (jumpBack) {
+            dispatch(ControlId::Play);
+            showPadFeedback(tr("Jumped to Loop IN — looping continues"));
+        }
         syncPerformancePadUi();
         return;
     }
@@ -1821,22 +1876,26 @@ void DeckWidget::handlePerformancePad(int pad, bool pressed)
             const bool wasPlaying = deck.playing.load() &&
                                     !deck.previewActive();
             const double positionBefore = deck.positionSec();
+            const bool jumpBack = wasPlaying && positionBefore >= slot.endSec;
             dispatchPerformancePadGesture(padMode_, pad);
             const auto id = static_cast<ControlId>(
                 static_cast<int>(ControlId::SavedLoop1) + pad);
+            if (jumpBack) dispatch(ControlId::Stop);
             dispatch(id, 1.0);
+            if (jumpBack) dispatch(ControlId::Play);
             const QString loopName = slot.label.isEmpty()
                 ? tr("captured loop %1").arg(pad + 1) : slot.label;
             if (wasPlaying) {
-                // This press is a one-shot arm event. Releasing the physical
+                // This press is a one-shot arm/jump. Releasing the physical
                 // pad must not cancel it or emit a misleading replay event.
                 padReleasePending_[pad] = false;
-                if (positionBefore < slot.endSec && deck.loopActive.load())
+                if (jumpBack && deck.loopActive.load())
+                    showPadFeedback(tr("Jumped to %1 — looping continues").arg(loopName));
+                else if (deck.loopActive.load())
                     showPadFeedback(tr("Armed %1 — it will loop when playback reaches it")
                                         .arg(loopName));
                 else
-                    showPadFeedback(tr("%1 is behind the playhead — pause to jump there")
-                                        .arg(loopName));
+                    showPadFeedback(tr("Could not activate %1").arg(loopName));
             } else {
                 // Paused decks retain the hot-cue-style hold preview; PLAY
                 // takes ownership and release then leaves transport running.
@@ -2396,6 +2455,79 @@ void DeckWidget::onTempoSlider(int value)
     // Effective BPM label refreshes on the timer tick.
 }
 
+bool DeckWidget::eventFilter(QObject* watched, QEvent* event)
+{
+    if (watched == bpmEdit_) {
+        if (event->type() == QEvent::KeyPress &&
+            static_cast<QKeyEvent*>(event)->key() == Qt::Key_Escape) {
+            syncBpmUi(true);
+            return true;
+        }
+        if (event->type() == QEvent::MouseButtonPress && !bpmEdit_->hasFocus() &&
+            static_cast<QMouseEvent*>(event)->button() == Qt::LeftButton) {
+            bpmEdit_->setFocus(Qt::MouseFocusReason);
+            bpmEdit_->selectAll();
+            return true;
+        }
+    }
+    return QWidget::eventFilter(watched, event);
+}
+
+void DeckWidget::applyTypedBpm()
+{
+    if (!bpmEdit_->isModified()) return;
+    const auto track = engine_->deck(deckIndex_).track();
+    // A pending edit belongs to the song/grid that was visible when typed.
+    if (!track || track != bpmTrack_ || track->bpm != bpmGrid_ ||
+        !std::isfinite(track->bpm) || track->bpm <= 0.0) {
+        syncBpmUi(true);
+        return;
+    }
+    bool ok = false;
+    const double bpm = bpmEdit_->text().trimmed().toDouble(&ok);
+    const double ratio = bpm / track->bpm;
+    if (!ok || !std::isfinite(ratio) || ratio < 0.01 || ratio > 4.0) {
+        syncBpmUi(true);
+        QToolTip::showText(bpmEdit_->mapToGlobal(QPoint(0, bpmEdit_->height())),
+            tr("Enter a BPM between %1 and %2.")
+                .arg(track->bpm * 0.01, 0, 'g', 12)
+                .arg(track->bpm * 4.0, 0, 'g', 12), bpmEdit_);
+        return;
+    }
+    dispatch(ControlId::Tempo, ratio);
+    syncBpmUi(true);
+}
+
+void DeckWidget::syncBpmUi(bool force)
+{
+    const auto track = engine_->deck(deckIndex_).track();
+    const double grid = track ? track->bpm : 0.0;
+    if (track != bpmTrack_ || grid != bpmGrid_) force = true;
+    bpmTrack_ = track;
+    bpmGrid_ = grid;
+    const bool valid = track && std::isfinite(grid) && grid > 0.0;
+    bpmEdit_->setEnabled(valid);
+    const QString key = track && !track->camelotKey.isEmpty()
+        ? track->camelotKey + QStringLiteral(" · ") : QString();
+    bpmLabel_->setText(key + (valid ? tr("BPM %1 →").arg(grid,0,'g',8) : tr("BPM — →")));
+    const QString tip = valid
+        ? tr("Type the playback BPM and press Enter or click away to apply. Esc cancels.\n"
+             "Original: %1 BPM. The saved beat grid stays unchanged.")
+              .arg(grid, 0, 'g', 12)
+        : tr("Load a song with a beat grid to type its playback BPM.");
+    bpmEdit_->setToolTip(tip);
+    bpmLabel_->setToolTip(tip);
+    if (force || !bpmEdit_->isModified()) {
+        const QString text = valid
+            ? QString::number(engine_->deck(deckIndex_).effectiveBpm(), 'g', 12)
+            : QString();
+        // Do not disturb selection/cursor on every 30 Hz refresh, or round a
+        // precise engine ratio merely because the user focused the field.
+        if (bpmEdit_->text() != text) bpmEdit_->setText(text);
+        bpmEdit_->setModified(false);
+    }
+}
+
 void DeckWidget::updateTempoRangeUi()
 {
     if (!tempoRangeBtn_ || !tempoSlider_) return;
@@ -2578,15 +2710,11 @@ void DeckWidget::trackChanged()
     if (t) {
         titleLabel_->setText(t->title.isEmpty() ? t->filePath : t->title);
         artistLabel_->setText(t->artist);
-        const QString key = t->camelotKey.isEmpty()
-                                ? QString()
-                                : t->camelotKey + QStringLiteral(" · ");
-        bpmLabel_->setText(key + QString::asprintf("BPM %.2f", t->bpm));
     } else {
         titleLabel_->setText(tr("—"));
         artistLabel_->clear();
-        bpmLabel_->setText(tr("BPM —"));
     }
+    syncBpmUi(true);
     if (jogWheel_)
         jogWheel_->setPositionSec(t ? engine_->deck(deckIndex_).positionSec()
                                     : 0.0,
@@ -2703,14 +2831,7 @@ void DeckWidget::refresh()
         }
         timeLabel_->setText(formatTime(pos) + " / -" +
                             formatTime(t->durationSec - pos));
-        double eff = deck.effectiveBpm();
-        // Camelot key next to BPM ("8A · BPM 128.00 → 128.00") — the key is
-        // filled in asynchronously by analysis, so re-check every tick.
-        const QString key = t->camelotKey.isEmpty()
-                                ? QString()
-                                : t->camelotKey + QStringLiteral(" · ");
-        bpmLabel_->setText(
-            key + QString::asprintf("BPM %.2f → %.2f", t->bpm, eff));
+        syncBpmUi();
         // Mirror the engine's tempo ratio when we're not dragging.
         if (!tempoSlider_->isSliderDown()) {
             const int sv = ratioToSlider(
@@ -2732,6 +2853,7 @@ void DeckWidget::refresh()
         }
     } else {
         lastWaveformPos_ = -1.0;
+        syncBpmUi();
         timeLabel_->setText(tr("0:00.0 / -0:00.0"));
         if (jogWheel_) jogWheel_->setPositionSec(0.0, false);
         if (beatLabel_) beatLabel_->setText(tr("BEAT —"));

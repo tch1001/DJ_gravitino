@@ -329,6 +329,31 @@ track positions. A held transition cue starts/jumps on its press, and PLAY
 while held latches it without rewinding. The inspector can move press, PLAY,
 and release together without changing the cue's source beat.
 
+The editor's `+ Loop…` dialog can create a loop definition and its start/exit
+timeline actions together. Loop IN and loop length use song beats; Start at
+and Repeat for use transition beats. Automatic Loop IN follows the existing
+transport at Start at. Creation uses existing `deck.transition_loop` press/
+release controls plus `deck.loop_exit`. Start behavior defaults to Jump to Loop IN:
+a same-beat `deck.stop`, loop press, `deck.play`, release sequence jumps exactly
+to IN and latches playback, including for an incoming song. Wait for song to reach
+IN (arm) retains ordinary saved-loop behavior: while playing it never seeks and
+repeats only on arrival; a stopped/held-preview deck gets a PLAY latch. Exit leaves
+the song playing. An optional
+definition-only mode adds no timeline action. This introduces no new file fields
+or capabilities and does not change permanent song loops.
+The main deck's CUSTOM loop-pad UI uses the same explicit Stop / loop press /
+Play gesture when clicked during playback after that loop's OUT. Recording the
+gesture retains those existing controls and the semantic loop definition, so
+the backward jump survives replay. A plain stored loop-arm event keeps its
+existing no-seek behavior; no format fields or capabilities are added.
+The Loop sequence view groups actual playback into stages, including Loop Halve
+and Loop Double changes. Its length buttons reuse the active source loop rather
+than allocating new pads. Adding a loop requires explicit replacement of an
+active same-song loop and refuses intervening transport actions that would cut
+its span short. Generated Loop Exit at a shared boundary precedes existing next
+loop presses. There is no stored loop-region ownership: an ordinary Loop Exit
+still exits whichever loop is active on its target deck.
+
 For Perform (including preview), outgoing `anchors.outgoing.track_beat` is
 authoritative entry and the outgoing deck starts playing. An older outgoing
 `initial_state.position_beat` or `playing` value remains preserved on save but
@@ -447,7 +472,7 @@ sound buzzy and should be auditioned.
 ### Held-voice pitch glide (`tone-play-glide.v1`)
 
 Optional `performance.tone_play.sustain.pitch_glide` changes only the held
-voice's pitch, continuously and linearly in semitones from `sustain.pitch` to
+voice's pitch, continuously in semitone space from `sustain.pitch` to
 `to_pitch`. Optional `delay_beats` holds the starting pitch first (default 0).
 The rise/fall then takes `duration_beats`, measured in transition beats, and
 stays at the target for the remainder of the hold. A pause before the rapid
@@ -473,6 +498,37 @@ a glide retain their previous serialization and sound.
 Positive delays also require `tone-play-glide-delay.v1`, so early glide-capable
 players cannot silently start rising too soon. Zero delay is omitted when saved
 and retains the original immediate-glide behavior.
+
+Optional `curve: smooth` eases departure and arrival using `t*t*(3-2*t)` and
+requires `tone-play-glide-curve.v1`. Absent `curve` or explicit `linear` retains
+the original linear behavior; linear is omitted on save. Other values are
+invalid. The editor's Hold target control adjusts the total hold duration to
+delay + glide + target hold, including the final release.
+
+### Tone-play filter (`tone-play-filter.v1`)
+
+Optional `performance.tone_play.filter` filters the combined short notes,
+held voice and echo/reverb returns, independently of deck filters:
+
+```yaml
+filter:
+  enabled: true
+  mode: high_pass
+  at_beat: 24
+  duration_beats: 4
+  from_hz: 20
+  to_hz: 6000
+```
+
+All six fields are required. Mode accepts `high_pass` or `low_pass`. Start is
+0–16384 transition beats, duration is 1/64–256 beats, and both cutoffs are
+20–20000 Hz; numeric values must be finite. Audio bypasses the filter exactly
+before `at_beat`, enters over 5 ms, sweeps logarithmically in frequency, then
+holds the final cutoff. A two-pole Butterworth filter processes only the sampler
+bus. It creates no sound or extra tail, and does not extend the transition end.
+Unknown fields round-trip. The capability is required even when disabled;
+absent or disabled filters preserve existing audio exactly. Preview hold plays
+the full authored hold with the filter translated to its preview clock.
 
 ### Continuing the sung vowel (`tone-play-vocal-continuation.v1`)
 
@@ -527,7 +583,8 @@ slice/key audition including tails. Preview hold stays dry.
 supports `timeline.v1`, `temporary-cues.v1`, `temporary-loops.v1`,
 `timeline-end.v1`, `tone-play.v1`, `tone-play-sustain.v1`, and
 `tone-play-effects.v1`, `tone-play-glide.v1`, `tone-play-glide-delay.v1`, and
-`tone-play-vocal-continuation.v1`, and `tone-play-stem-source.v1`.
+`tone-play-vocal-continuation.v1`, `tone-play-stem-source.v1`,
+`tone-play-glide-curve.v1`, and `tone-play-filter.v1`.
 Unknown required capabilities allow inspection but block
 Perform/Tutorial with a clear
 compatibility error.

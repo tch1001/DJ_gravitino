@@ -140,7 +140,7 @@ QJsonObject AppControl::state() const {
         {"preparation",engineJson(*w->engine_)},{"live_decks",engineJson(*w->liveSet_->liveEngine())},
         {"live",w->liveSet_->diagnosticState()},
         {"routing",QJsonObject{{"master_output",w->engine_->outputDeviceName()},{"preparation_output",w->engine_->preparationOutputName()},
-            {"preparation_preference",w->engine_->preparationOutputPreference()},{"headphones",w->engine_->headphoneOutputAvailable()},
+            {"preparation_preference",w->engine_->preparationOutputPreference()},{"preparation_shared_with_master",w->engine_->preparationSharesMaster()},{"headphones",w->engine_->headphoneOutputAvailable()},
             {"live_program",w->engine_->liveProgramActive()},{"editor_preview",w->engine_->exclusivePreviewActive()}}},
         {"midi",QJsonObject{{"connected",w->midi_->controllerConnected()},{"name",w->midi_->controllerName()},
             {"input_frozen",w->midi_->hardwareInputFrozen()},{"pending_pickups",int(w->midi_->pendingTakeovers().size())}}},

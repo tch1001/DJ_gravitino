@@ -12,6 +12,7 @@ namespace gvt {
 
 struct TrackData;
 struct GvtFile;
+struct AudioAlignment;
 
 struct CatalogTransitionLink {
     QString transitionId;
@@ -37,7 +38,20 @@ public:
                               bool outgoing) const;
     QString songIdForAsset(const QString& assetPath) const;
     QStringList assetsForSong(const QString& songId) const;
+    // Per-transition/endpoint local load preferences; never portable recipe data.
+    QString preferredAsset(const QString& transitionId, bool outgoing) const;
+    bool setPreferredAssets(const QString& transitionId, const QString& outgoingPath,
+                            const QString& incomingPath, QString* error = nullptr);
     double canonicalBeatOffsetForAsset(const QString& assetPath) const;
+    bool isAlignedReplacement(const QString& assetPath) const;
+    QStringList alignedAssetsForRoot(const QString& libraryRoot) const;
+
+    // One atomic catalog update, with a preserved pre-edit copy. Endpoint
+    // links must come from portable transitions matched to the reference.
+    bool alignReplacement(const TrackData& reference, const TrackData& replacement,
+                          const AudioAlignment& alignment,
+                          const std::vector<CatalogTransitionLink>& endpoints,
+                          QString* error);
 
     // Library file moves retain arrangement IDs, offsets and endpoint bindings.
     // Refuse collisions or externally changed catalog data; never rematch audio.

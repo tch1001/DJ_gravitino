@@ -148,6 +148,49 @@ void audition_and_perform_render_the_same_recipe_in_either_deck_order(bool keyLo
     CHECK(start && start->audible && std::fabs(start->sourceBeat - 2.75) < 1e-8);
 }
 
+void loop_jump_starts_at_exact_in_without_waiting(bool incoming, bool keyLock) {
+    using namespace gvt;
+    for (double source : {2.44626227343747, 12.44626227343747}) {
+        ControlBus bus; AudioEngine engine(&bus);
+        auto out = track(220, 120), in = track(330, 120);
+        engine.deck(0).loadTrack(out); engine.deck(1).loadTrack(in);
+        engine.deck(0).preservePitch = engine.deck(1).preservePitch = keyLock;
+        GvtFile file = fixture();
+        file.from.bpm = file.to.bpm = file.masterBpm = 120;
+        file.from.title = "Outgoing"; file.to.title = "Incoming";
+        file.from.durationSec = file.to.durationSec = 8;
+        file.initialTo.playing = true; file.initialTo.tempoRatio = 1;
+        file.endBeat = 4; file.events.clear(); file.transitionCues.clear();
+        const Role role = incoming ? Role::ToDeck : Role::FromDeck;
+        TransitionSavedLoop loop; loop.id = "drum-hit"; loop.role = role;
+        loop.startTrackBeat = source; loop.endTrackBeat = source + .5;
+        file.transitionLoops.push_back(loop);
+        GvtEvent press {2, role, ControlId::TransitionCue1, 1, Curve::Step}; press.loopId = loop.id;
+        auto release = press; release.value = 0;
+        file.events = {{2, role, ControlId::Stop, 1, Curve::Step}, press,
+            {2, role, ControlId::Play, 1, Curve::Step}, release};
+        QString error; GvtFile parsed;
+        const bool parsedOk = transitionParse(transitionSerialize(file), parsed, &error);
+        CHECK(parsedOk);
+        if (!parsedOk) { std::fprintf(stderr, "%s\n", qPrintable(error)); continue; }
+        prepareTransitionSetup(bus, engine, parsed, 0); positionTransitionPerform(engine, parsed, 0);
+        TransitionPlayer player(&bus, &engine); transitionPlayerUseExternalClock(&player, true);
+        CHECK(player.arm(parsed, 0, true, &error));
+        bus.dispatch({0, ControlId::Play, 1}, Origin::Replay);
+        transitionPlayerAdvanceToBeat(&player, 2);
+        auto& deck = engine.deck(incoming ? 1 : 0); const auto& asset = incoming ? in : out;
+        if (!(deck.playing && deck.loopActive && !deck.previewActive()))
+            std::fprintf(stderr, "jump incoming=%d source=%.15f playing=%d loop=%d preview=%d\n", incoming, source, int(deck.playing.load()), int(deck.loopActive.load()), int(deck.previewActive()));
+        CHECK(deck.playing && deck.loopActive && !deck.previewActive());
+        CHECK(std::abs(transitionBeatAtSec(parsed, *asset, deck.positionSec()) - source) < 1e-8);
+        std::vector<float> pcm(14400 * 2); engine.renderOffline(pcm.data(), 14400);
+        CHECK(deck.playing && deck.loopActive && !deck.previewActive());
+        CHECK(std::abs(transitionBeatAtSec(parsed, *asset, deck.positionSec()) - (source + .1)) < .001);
+        CHECK(std::all_of(pcm.begin(), pcm.end(), [](float x) { return std::isfinite(x); }));
+        player.abort();
+    }
+}
+
 void missing_snapshot_ramps_start_from_live_fx_and_stem_values() {
     using namespace gvt;
     ControlBus bus;
@@ -185,6 +228,8 @@ int main(int argc, char** argv) {
     for (bool keyLock : {false, true})
         for (int from : {0, 1})
             audition_and_perform_render_the_same_recipe_in_either_deck_order(keyLock, from);
+    for (bool incoming : {false, true}) for (bool keyLock : {false, true})
+        loop_jump_starts_at_exact_in_without_waiting(incoming, keyLock);
     missing_snapshot_ramps_start_from_live_fx_and_stem_values();
     return failures ? 1 : 0;
 }

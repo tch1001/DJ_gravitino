@@ -14,12 +14,13 @@ struct TonePlayNote {
     double velocity = 0.8;
     QJsonObject extraYaml;
 };
-// Continuous semitone-linear motion of the held voice, independent of note gates.
+// Continuous motion in semitone space, independent of foreground note gates.
 struct TonePlayPitchGlide {
     int toPitch = 60;
     double duration = 4;
     QJsonObject extraYaml;
     double delay = 0; // transition beats at the original held pitch before rising/falling
+    bool smooth = false; // eased arrival/departure; omitted for legacy linear glides
 };
 // A single continuous background voice, independent of the foreground notes.
 // Only the steady vowel region repeats; deck transport and the slice are untouched.
@@ -43,6 +44,13 @@ struct TonePlayEffects {
     double sustainDucking = 0;
     QJsonObject extraYaml;
 };
+// A separate sampler-bus insert: includes held voice, short notes and their tails.
+// Times are transition beats; cutoff moves logarithmically, then stays at toHz.
+struct TonePlayFilter {
+    bool enabled = true, highPass = true;
+    double beat = 0, duration = 4, fromHz = 20, toHz = 6000;
+    QJsonObject extraYaml;
+};
 struct TonePlayPattern {
     bool enabled = true;
     double sourceStartBeat = 0.0, sourceEndBeat = 0.5;
@@ -54,6 +62,7 @@ struct TonePlayPattern {
     std::optional<TonePlaySustain> sustain;
     std::optional<TonePlayEffects> effects;
     bool vocalsOnly = false; // source_stem: vocals; absent/full_mix retains original sampler sound
+    std::optional<TonePlayFilter> filter;
 };
 bool validateTonePlay(const TonePlayPattern &, QString *error);
 bool parseTonePlay(const QJsonValue &, std::optional<TonePlayPattern> &, QString *error);
@@ -62,4 +71,5 @@ double tonePlayEndBeat(const TonePlayPattern &);
 QString tonePlayPitchName(int pitch);
 double tonePlaySustainPitch(const TonePlaySustain &, double elapsedBeats);
 bool tonePlayNeedsVocalStems(const std::optional<TonePlayPattern> &);
+double tonePlayFilterHz(const TonePlayFilter &, double transitionBeat);
 } // namespace gvt

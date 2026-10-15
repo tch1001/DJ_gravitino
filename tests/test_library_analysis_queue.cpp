@@ -7,20 +7,27 @@
 #include "ui/Theme.h"
 #include "control/ControlBus.h"
 #include <QApplication>
+#include <QComboBox>
+#include <QDialog>
+#include <QDialogButtonBox>
 #include <QDataStream>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
 #include <QLineEdit>
+#include <QLabel>
 #include <QPushButton>
+#include <QPersistentModelIndex>
 #include <QSettings>
 #include <QSortFilterProxyModel>
 #include <QTableView>
 #include <QTemporaryDir>
 #include <QThread>
+#include <QTimer>
 #include <QUuid>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 
 namespace {
@@ -88,6 +95,7 @@ void load_requests_skip_background_work_and_do_not_duplicate(const QString& root
 {
     Workers work;
     gvt::TrackLibrary library;
+    library.setAutoLoadingPaused(false);
     gvt::detail::setLibraryAnalyzerForTesting(library, work.analyzer());
     library.scanFolder(fixtures(root, "priority", 0, 8));
     CHECK(until([&] { return work.calls[0] && work.calls[1] && work.calls[2]; }));
@@ -127,12 +135,208 @@ void load_requests_skip_background_work_and_do_not_duplicate(const QString& root
     for (int i = 0; i < 8; ++i) CHECK(work.calls[i] == 1);
 }
 
+void long_recordings_load_on_demand_and_clear_safely(const QString& root)
+{
+    using namespace gvt;
+    const auto dir=root+"/long-audio"; CHECK(QDir().mkpath(dir));
+    const std::array<double,4> durations{600.0,600.001,1200.0,1800.0};
+    const auto create=[&](int n,const QString& folder) {
+        CHECK(QDir().mkpath(folder));
+        const auto path=folder+QStringLiteral("/%1.wav").arg(n,2,10,QLatin1Char('0'));
+        QFile file(path); CHECK(file.open(QIODevice::WriteOnly));
+        QDataStream out(&file); out.setByteOrder(QDataStream::LittleEndian);
+        const auto bytes=quint32(std::llround(durations[n]*1000)*2);
+        file.write("RIFF",4); out << quint32(36+bytes); file.write("WAVEfmt ",8);
+        out << quint32(16) << quint16(1) << quint16(1) << quint32(1000) << quint32(2000) << quint16(2) << quint16(16);
+        file.write("data",4); out << bytes; CHECK(file.resize(44+bytes));
+        return path;
+    };
+    for(int n=0;n<3;++n) create(n,dir);
+    std::array<std::atomic<int>,4> calls{};
+    TrackLibrary library;
+    library.setAutoLoadingPaused(false);
+    const detail::LibraryAnalyzer analyzer=[&](const QString& path,QString*,const detail::AnalysisProgress&) {
+        const int n=QFileInfo(path).baseName().toInt(); ++calls[n];
+        auto track=std::make_shared<TrackData>(); track->filePath=path;
+        track->title=QStringLiteral("Recording %1").arg(n); track->durationSec=durations[n];
+        track->bpm=123.456; track->firstBeatSec=.375; track->camelotKey="8A";
+        track->fingerprint=QStringLiteral("gvfp1:long-%1").arg(n);
+        track->hotCues[0]=42.5; track->savedLoops[0]={12.0,16.0,"Keep"};
+        track->pcm.resize(32768,.25f); track->overviewPeaks.resize(32,.5f);
+        return track;
+    };
+    detail::setLibraryAnalyzerForTesting(library,analyzer);
+    int checked=0,total=0;
+    QObject::connect(&library,&TrackLibrary::scanProgress,&library,[&](int done,int count){checked=done; total=count;});
+    library.scanFolder(dir);
+    CHECK(until([&]{return checked==3;}));
+    CHECK(calls[0]==1 && calls[1]==0 && calls[2]==0);
+    CHECK(library.trackAt(0)); // Exactly 10 minutes remains an ordinary track.
+    CHECK(!library.trackAt(1) && !library.trackAt(2));
+    CHECK(library.profileAt(1) && library.profileAt(1)->durationSec>600.0);
+    CHECK(library.index(1,4).data(Qt::UserRole).toDouble()>600.0);
+    CHECK(library.index(1,5).data().toString().contains("not loaded"));
+    CHECK(!library.index(1,5).data(TrackLibrary::AnalysisProgressRole).isValid());
+    // Import alone must not allocate a long recording either.
+    CHECK(library.addAudioFiles({create(3,root+"/long-import")})==1);
+    CHECK(until([&]{return checked==4;})); CHECK(total==4 && calls[3]==0);
+    ControlBus bus; AudioEngine engine(&bus); TransitionStore store;
+    LibraryWidget widget(&library,&engine,&store); widget.show();
+    auto* table=widget.findChild<QTableView*>("trackLibraryTable");
+    auto* load=widget.findChild<QPushButton*>("libraryLoadA");
+    auto* clear=widget.findChild<QPushButton*>("libraryClearLongAudio");
+    auto* status=widget.findChild<QLabel*>("libraryMemoryStatus");
+    CHECK(table && load && clear && status);
+    if(!table || !load || !clear || !status) return;
+    // Explicit Load hydrates a deferred track using the usual safe pending load.
+    auto* proxy=qobject_cast<QSortFilterProxyModel*>(table->model()); CHECK(proxy);
+    table->setCurrentIndex(proxy->mapFromSource(library.index(1,0)));
+    load->click(); CHECK(until([&]{return bool(engine.deck(0).track());}));
+    CHECK(calls[1]==1 && engine.deck(0).track()==library.trackAt(1));
+    library.prioritizeAnalysis(2); CHECK(until([&]{return bool(library.trackAt(2));}));
+    auto pendingReference=library.trackAt(2); // editor/render references are protected too
+    auto result=library.clearLongAudioFromRam();
+    CHECK(result.cleared==0 && result.inUse==2 && result.bytesFreed==0);
+    pendingReference.reset();
+    clear->click(); CHECK(!library.trackAt(2));
+    CHECK(library.trackAt(1) && !engine.deck(0).track()->pcm.empty());
+    CHECK(status->text().contains("1 long recordings cleared"));
+    const auto profile=library.profileAt(2);
+    CHECK(profile && profile->pcm.empty() && profile->overviewPeaks.empty());
+    CHECK(profile->bpm==123.456 && profile->firstBeatSec==.375 && profile->camelotKey=="8A");
+    CHECK(profile->hotCues[0]==42.5 && profile->savedLoops[0].label=="Keep");
+    CHECK(library.index(2,0).data().toString()=="Recording 2");
+    CHECK(library.index(2,2).data(Qt::UserRole).toDouble()==123.456);
+    CHECK(checked==total && calls[2]==1); // Clearing never schedules a reload.
+    CHECK(library.prioritizeAnalysis(2));
+    CHECK(until([&]{return calls[2]==2 && bool(library.trackAt(2));}));
+    CHECK(checked==total); // Reloads do not inflate the scan count.
+    engine.deck(0).loadTrack({});
+    result=library.clearLongAudioFromRam();
+    CHECK(result.cleared==2 && result.bytesFreed>0 && result.inUse==0);
+    CHECK(library.trackAt(0) && !library.trackAt(1) && !library.trackAt(2));
+    library.scanFolder(dir);
+    CHECK(checked==4 && total==4 && calls[0]==1);
+    CHECK(!library.trackAt(1) && !library.trackAt(2)); // Reopen keeps cleared audio unloaded.
+    // A fresh scan still honors LOAD arriving during its header probe.
+    TrackLibrary fresh;
+    fresh.setAutoLoadingPaused(false);
+    detail::setLibraryAnalyzerForTesting(fresh,analyzer);
+    fresh.scanFolder(dir); CHECK(fresh.prioritizeAnalysis(1));
+    CHECK(until([&]{return bool(fresh.trackAt(1));}));
+    CHECK(calls[1]==2 && !fresh.trackAt(2));
+}
+
+void reopening_a_folder_only_adds_new_files(const QString& root)
+{
+    using namespace gvt;
+    Workers work;
+    work.released[0]=true;
+    TrackLibrary library;
+    library.setAutoLoadingPaused(false);
+    detail::setLibraryAnalyzerForTesting(library,work.analyzer());
+    const auto dir=fixtures(root,"incremental",0,6);
+    library.scanFolder(dir);
+    CHECK(until([&]{return library.trackAt(0) && work.calls[1] && work.calls[2] && work.calls[3];}));
+    auto loaded=library.trackAt(0);
+    QPersistentModelIndex existing(library.index(0,0));
+    int resets=0,checked=0,total=0;
+    QObject::connect(&library,&TrackLibrary::modelReset,&library,[&]{++resets;});
+    QObject::connect(&library,&TrackLibrary::scanProgress,&library,[&](int done,int count){checked=done;total=count;});
+    ControlBus bus; AudioEngine engine(&bus); TransitionStore store;
+    LibraryWidget widget(&library,&engine,&store);
+    auto* table=widget.findChild<QTableView*>("trackLibraryTable");
+    auto* load=widget.findChild<QPushButton*>("libraryLoadA");
+    CHECK(table && load);
+    if (!table || !load) return;
+    auto* proxy=qobject_cast<QSortFilterProxyModel*>(table->model()); CHECK(proxy);
+    table->setCurrentIndex(proxy->mapFromSource(library.index(5,0)));
+    load->click(); CHECK(until([&]{return work.calls[5]==1;}));
+    fixtures(root,"incremental",6,7); // Download a request while existing jobs run.
+    library.scanFolder(dir+"/.");
+    library.scanFolder(dir);
+    CHECK(resets==0 && existing.isValid() && library.trackAt(0)==loaded);
+    CHECK(library.trackCount()==7 && checked==1 && total==7);
+    CHECK(table->currentIndex().data().toString()==library.index(5,0).data().toString());
+    CHECK(work.calls[0]==1 && work.calls[1]==1 && work.calls[2]==1 && work.calls[3]==1 && work.calls[5]==1);
+    work.releaseAll();
+    CHECK(until([&]{return checked==7 && bool(engine.deck(0).track());}));
+    CHECK(engine.deck(0).track()==library.trackAt(5)); // Pending LOAD survived the reopen.
+    library.scanFolder(dir);
+    for(int i=0;i<7;++i) CHECK(work.calls[i]==1);
+    CHECK(resets==0 && library.trackAt(0)==loaded);
+}
+
+void every_launch_starts_paused_and_manual_loads_still_work(const QString& root)
+{
+    using namespace gvt;
+    Workers work;
+    // A Resume saved by an older version must not start background workers.
+    QSettings().setValue("library/autoLoadingPaused", false);
+    TrackLibrary library;
+    CHECK(library.autoLoadingPaused());
+    detail::setLibraryAnalyzerForTesting(library,work.analyzer());
+    { TrackLibrary nextLaunch; CHECK(nextLaunch.autoLoadingPaused()); }
+    int checked=0,total=0,ready=0;
+    QObject::connect(&library,&TrackLibrary::scanProgress,&library,[&](int done,int count){checked=done;total=count;});
+    QObject::connect(&library,&TrackLibrary::trackReady,&library,[&](int){++ready;});
+    library.scanFolder(fixtures(root,"pause",0,6));
+    CHECK(library.addAudioFiles({fixtures(root,"paused-import",10,11)+"/10.wav"})==1);
+    QCoreApplication::processEvents();
+    for(int i=0;i<32;++i) CHECK(work.calls[i]==0);
+    CHECK(library.index(0,5).data().toString().contains("paused"));
+    ControlBus bus; AudioEngine engine(&bus); TransitionStore store;
+    LibraryWidget widget(&library,&engine,&store); widget.show();
+    auto* table=widget.findChild<QTableView*>("trackLibraryTable");
+    auto* load=widget.findChild<QPushButton*>("libraryLoadA");
+    auto* pause=widget.findChild<QPushButton*>("libraryPauseAutoLoading");
+    CHECK(table && load && pause);
+    if(!table || !load || !pause) { library.setAutoLoadingPaused(false); return; }
+    CHECK(pause->isChecked() && pause->text()=="Resume auto loading");
+    auto* proxy=qobject_cast<QSortFilterProxyModel*>(table->model()); CHECK(proxy);
+    table->setCurrentIndex(proxy->mapFromSource(library.index(5,0)));
+    work.released[5]=true;
+    load->click(); CHECK(until([&]{return bool(engine.deck(0).track());}));
+    CHECK(library.autoLoadingPaused() && work.calls[5]==1 && checked==1 && ready==1);
+    CHECK(work.calls[0]==0 && work.calls[10]==0);
+    const auto loaded=library.trackAt(5);
+    pause->click();
+    CHECK(!library.autoLoadingPaused() && pause->text()=="Pause auto loading");
+    // Imports keep priority when resumed, followed by ordinary background jobs.
+    CHECK(until([&]{return work.calls[10] && work.calls[0] && work.calls[1];}));
+    CHECK(library.prioritizeAnalysis(4));
+    CHECK(until([&]{return work.calls[4]==1;}));
+    pause->click();
+    // Promote a just-cancelled background job before processing its completion.
+    work.released[1]=true;
+    CHECK(library.prioritizeAnalysis(1));
+    CHECK(until([&]{
+        return library.trackAt(1) && !library.index(0,5).data(TrackLibrary::AnalysisActiveRole).toBool() &&
+            !library.index(6,5).data(TrackLibrary::AnalysisActiveRole).toBool();
+    }));
+    CHECK(work.calls[1]==2 && checked==2 && ready==2 && total==7);
+    CHECK(library.index(4,5).data(TrackLibrary::AnalysisActiveRole).toBool());
+    work.released[4]=true;
+    CHECK(until([&]{return bool(library.trackAt(4));}));
+    CHECK(work.calls[4]==1 && checked==3 && ready==3); // In-flight manual LOAD was not cancelled.
+    CHECK(library.trackAt(5)==loaded && engine.deck(0).track()==loaded);
+    CHECK(library.index(0,5).data(TrackLibrary::AnalysisErrorRole).toString().isEmpty());
+    CHECK(library.index(0,5).data().toString().contains("paused"));
+    { TrackLibrary nextLaunch; CHECK(nextLaunch.autoLoadingPaused()); }
+    work.releaseAll(); pause->click();
+    CHECK(until([&]{return checked==7;}));
+    CHECK(ready==7 && work.calls[5]==1 && work.calls[4]==1 && work.calls[0]==2 && work.calls[10]==2);
+    { TrackLibrary nextLaunch; CHECK(nextLaunch.autoLoadingPaused()); }
+    CHECK(!library.autoLoadingPaused()); // A new session does not pause this one.
+}
+
 void transition_click_prioritizes_both_songs_and_waits_for_verified_audio(const QString& root)
 {
     using namespace gvt;
     Workers work;
     ControlBus bus; AudioEngine engine(&bus);
-    TrackLibrary library; TransitionStore transitions;
+    TrackLibrary library;
+    library.setAutoLoadingPaused(false); TransitionStore transitions;
     const auto dir = fixtures(root, "transition-priority", 0, 9);
     for (int n : {7, 8}) {
         TrackData profile;
@@ -224,6 +428,125 @@ void progress_never_repeats_matching_and_invalidations_stay_local()
     CHECK(calls == 4);
 }
 
+void alternate_audio_is_suggested_and_local_defaults_never_replace_playing_audio(const QString& root)
+{
+    using namespace gvt;
+    const auto oldTransitions = qgetenv("GRAVITINO_TRANSITIONS_DIR");
+    qputenv("GRAVITINO_TRANSITIONS_DIR", (root + "/alternate-transitions").toUtf8());
+    Workers work; work.releaseAll();
+    TrackLibrary library;
+    library.setAutoLoadingPaused(false);
+    detail::setLibraryAnalyzerForTesting(library, work.analyzer());
+    library.scanFolder(fixtures(root, "alternates", 0, 4));
+    CHECK(until([&] { return library.trackAt(0) && library.trackAt(1) && library.trackAt(2) && library.trackAt(3); }));
+    auto a = library.trackAt(0), b = library.trackAt(1);
+    auto alternateA = library.trackAt(2), alternateB = library.trackAt(3);
+    if (!a || !b || !alternateA || !alternateB) return;
+    TransitionStore store; store.setSongCatalog(library.songCatalog());
+    GvtFile file;
+    file.name = "ZZZ confirmed alternate"; file.masterBpm = 120; file.endBeat = 4;
+    file.from.title = a->title; file.from.fingerprint = a->fingerprint; file.from.bpm = 120;
+    file.to.title = b->title; file.to.fingerprint = b->fingerprint; file.to.bpm = 120;
+    file.from.durationSec = file.to.durationSec = 16;
+    QString error;
+    CHECK(!store.save(file, &error).isEmpty());
+    GvtFile other = file; other.id.clear(); other.filePath.clear(); other.name = "AAA unrelated";
+    CHECK(!store.save(other, &error).isEmpty());
+    QFile recipe(file.filePath); CHECK(recipe.open(QIODevice::ReadOnly)); const auto before = recipe.readAll(); recipe.close();
+    ControlBus bus; AudioEngine engine(&bus);
+    LibraryWidget widget(&library, &engine, &store); widget.resize(1000, 600); widget.show();
+    auto* tab = widget.findChild<QPushButton*>("transitionLibraryTab");
+    auto* table = widget.findChild<QTableView*>("transitionLibraryTable");
+    CHECK(tab && table); if (!tab || !table) return;
+    tab->click(); table->sortByColumn(3, Qt::AscendingOrder);
+    engine.deck(0).loadTrack(alternateA); engine.deck(0).playing.store(true);
+    CHECK(until([&] { return table->model()->index(0, 3).data().toString() == other.name; }));
+    CHECK(!isReliableTrackMatch(matchTrack(file.from, *alternateA)));
+    for (const auto& [original, alternate] : {std::pair{a, alternateA}, std::pair{b, alternateB}}) {
+        CHECK(library.songCatalog()->confirmBinding(alternate->filePath, original->songId, 0, &error));
+        alternate->songId = original->songId;
+        alternate->isAlignedReplacement = true;
+    }
+    QElapsedTimer priorityRefresh; priorityRefresh.start();
+    CHECK(until([&] { return priorityRefresh.elapsed() > 150; }));
+    CHECK(!table->model()->index(0, 0).data(Qt::UserRole + 1).toBool());
+    CHECK(library.songCatalog()->confirmEndpointBinding(file.id, true, a->songId, &error));
+    CHECK(library.songCatalog()->confirmEndpointBinding(file.id, false, b->songId, &error));
+    library.rebuildTransitionGraph(store);
+    CHECK(until([&] { return table->model()->index(0, 3).data().toString() == file.name; }));
+    CHECK(table->model()->index(0, 0).data(Qt::UserRole + 1).toBool());
+    table->sortByColumn(3, Qt::DescendingOrder);
+    CHECK(table->model()->index(0, 3).data().toString() == file.name);
+    auto legacy = file; legacy.sourceFormat = TransitionSourceFormat::LegacyGvt;
+    CHECK(!store.matchesEndpoint(legacy, true, *alternateA));
+    // Both endpoints independently offer both files, with paths distinguishing encodes.
+    table->setCurrentIndex(table->model()->index(0, 0));
+    QTimer::singleShot(0, &widget, [&] {
+        auto* dialog = widget.findChild<QDialog*>("transitionDefaultAudioDialog");
+        CHECK(dialog); if (!dialog) return;
+        auto* out = dialog->findChild<QComboBox*>("defaultOutgoingAudio");
+        auto* in = dialog->findChild<QComboBox*>("defaultIncomingAudio");
+        auto* save = dialog->findChild<QPushButton*>("saveDefaultAudio");
+        CHECK(out && in && save);
+        if (!out || !in || !save) { dialog->reject(); return; }
+        CHECK(out->count() == 3 && in->count() == 3);
+        out->setCurrentIndex(out->findData(alternateA->filePath));
+        in->setCurrentIndex(in->findData(alternateB->filePath));
+        CHECK(save->isEnabled());
+        dialog->grab().save("/tmp/gravitino-default-audio-test.png");
+        save->click();
+        if (dialog->isVisible()) dialog->reject(); // Never hang on a failed assertion.
+    });
+    CHECK(QMetaObject::invokeMethod(&widget, "chooseSelectedDefaultAudio", Qt::DirectConnection));
+    CHECK(store.preferredAsset(file, true) == alternateA->filePath);
+    CHECK(store.preferredAsset(file, false) == alternateB->filePath);
+    SongCatalog reloaded(library.songCatalog()->path());
+    CHECK(reloaded.preferredAsset(file.id, true) == alternateA->filePath);
+    CHECK(!store.setPreferredAssets(file, b->filePath, alternateB->filePath, &error));
+    CHECK(store.preferredAsset(file, true) == alternateA->filePath);
+    // Selection honors defaults while stopped, then preserves a different compatible playing file.
+    engine.deck(0).playing.store(false);
+    auto click = [&] {
+        int row = 0;
+        while (row < table->model()->rowCount() && table->model()->index(row, 3).data().toString() != file.name) ++row;
+        CHECK(row < table->model()->rowCount());
+        CHECK(QMetaObject::invokeMethod(&widget, "onTransitionClicked", Qt::DirectConnection,
+            Q_ARG(QModelIndex, table->model()->index(row, 0))));
+    };
+    click();
+    CHECK(engine.deck(0).track() == alternateA && engine.deck(1).track() == alternateB);
+    click(); // deselect, allowing another explicit load
+    engine.deck(0).loadTrack(a); engine.deck(0).playing.store(true);
+    click();
+    CHECK(engine.deck(0).track() == a && engine.deck(0).playing.load());
+    CHECK(engine.deck(1).track() == alternateB);
+    engine.deck(0).playing.store(false);
+    click(); // deselect
+    const auto hidden = alternateA->filePath + ".unavailable";
+    CHECK(QFile::rename(alternateA->filePath, hidden));
+    click(); // unavailable default falls back to the remaining compatible file
+    CHECK(engine.deck(0).track() == a && engine.deck(1).track() == alternateB);
+    table->setCurrentIndex(table->model()->index(0, 0));
+    QTimer::singleShot(0, &widget, [&] {
+        auto* dialog = widget.findChild<QDialog*>("transitionDefaultAudioDialog");
+        CHECK(dialog); if (!dialog) return;
+        auto* out = dialog->findChild<QComboBox*>("defaultOutgoingAudio");
+        auto* save = dialog->findChild<QPushButton*>("saveDefaultAudio");
+        CHECK(out && out->currentText().contains("Unavailable"));
+        CHECK(save && !save->isEnabled());
+        if (out) out->setCurrentIndex(0);
+        CHECK(save && save->isEnabled());
+        dialog->reject(); // cancel keeps the saved preference
+    });
+    CHECK(QMetaObject::invokeMethod(&widget, "chooseSelectedDefaultAudio", Qt::DirectConnection));
+    CHECK(store.preferredAsset(file, true) == alternateA->filePath);
+    CHECK(QFile::rename(hidden, alternateA->filePath));
+    CHECK(store.setPreferredAssets(file, {}, {}, &error));
+    CHECK(store.preferredAsset(file, true).isEmpty() && store.preferredAsset(file, false).isEmpty());
+    CHECK(recipe.open(QIODevice::ReadOnly)); CHECK(recipe.readAll() == before);
+    qputenv("GRAVITINO_TRANSITIONS_DIR", oldTransitions);
+}
+
 void searching_and_painting_do_not_rescan_songs_during_analysis(const QString& root)
 {
     using namespace gvt;
@@ -239,6 +562,7 @@ void searching_and_painting_do_not_rescan_songs_during_analysis(const QString& r
             return TrackLibrary::data(index, role);
         }
     } library;
+    library.setAutoLoadingPaused(false);
     Workers work;
     const auto dir = fixtures(root, "search-audio", 0, 24);
     std::vector<TrackDataPtr> profiles;
@@ -354,6 +678,7 @@ void request_import_keeps_existing_tracks_and_workers(const QString& root)
 {
     Workers work;
     gvt::TrackLibrary library;
+    library.setAutoLoadingPaused(false);
     gvt::detail::setLibraryAnalyzerForTesting(library,work.analyzer());
     const auto old=fixtures(root,"import-old",0,4);
     library.scanFolder(old);
@@ -379,6 +704,7 @@ void errors_retry_and_rescans_cancel_old_results(const QString& root)
 {
     Workers work;
     gvt::TrackLibrary library;
+    library.setAutoLoadingPaused(false);
     gvt::detail::setLibraryAnalyzerForTesting(library, work.analyzer());
     library.scanFolder(fixtures(root, "errors", 0, 4));
     work.fail[3] = true;
@@ -405,6 +731,7 @@ void errors_retry_and_rescans_cancel_old_results(const QString& root)
     shutdown.start();
     {
         gvt::TrackLibrary quitting;
+        quitting.setAutoLoadingPaused(false);
         gvt::detail::setLibraryAnalyzerForTesting(quitting, work.analyzer());
         quitting.scanFolder(fixtures(root, "shutdown", 20, 24));
         CHECK(until([&] { return work.calls[20] == 1; }));
@@ -419,6 +746,7 @@ void queued_loads_follow_the_requested_song_not_selection(const QString& root)
     gvt::ControlBus bus;
     gvt::AudioEngine engine(&bus); // no audio device
     gvt::TrackLibrary library;
+    library.setAutoLoadingPaused(false);
     gvt::TransitionStore transitions;
     gvt::detail::setLibraryAnalyzerForTesting(library, work.analyzer());
     library.scanFolder(fixtures(root, "ui", 0, 9));
@@ -554,12 +882,18 @@ int main(int argc, char** argv)
     QTemporaryDir temporary;
     CHECK(temporary.isValid());
     if (!temporary.isValid()) return 1;
-    QSettings::setPath(QSettings::NativeFormat, QSettings::UserScope, temporary.path());
+    QCoreApplication::setOrganizationName("GravitinoTests");
+    QSettings::setDefaultFormat(QSettings::IniFormat);
+    QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, temporary.path());
     qputenv("GRAVITINO_CACHE_DIR", temporary.filePath("cache").toUtf8());
     qputenv("GRAVITINO_CATALOG_PATH", temporary.filePath("catalog.json").toUtf8());
     qputenv("GRAVITINO_TRANSITIONS_DIR", temporary.filePath("transitions").toUtf8());
     load_requests_skip_background_work_and_do_not_duplicate(temporary.path());
+    long_recordings_load_on_demand_and_clear_safely(temporary.path());
+    reopening_a_folder_only_adds_new_files(temporary.path());
+    every_launch_starts_paused_and_manual_loads_still_work(temporary.path());
     transition_click_prioritizes_both_songs_and_waits_for_verified_audio(temporary.path());
+    alternate_audio_is_suggested_and_local_defaults_never_replace_playing_audio(temporary.path());
     progress_never_repeats_matching_and_invalidations_stay_local();
     searching_and_painting_do_not_rescan_songs_during_analysis(temporary.path());
     request_import_keeps_existing_tracks_and_workers(temporary.path());

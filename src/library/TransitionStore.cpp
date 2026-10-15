@@ -97,6 +97,8 @@ bool transitionTrackMatchReliable(const GvtFile& file,
                                   const GvtTrackRef& ref,
                                   const TrackData& track)
 {
+    if (file.sourceFormat != TransitionSourceFormat::PortableYaml && track.isAlignedReplacement)
+        return false;
     const MatchQuality quality = matchTrack(ref, track);
     if (file.sourceFormat == TransitionSourceFormat::PortableYaml)
         return quality == MatchQuality::Fingerprint ||
@@ -202,12 +204,40 @@ QString TransitionStore::endpointSongBinding(const GvtFile& file, bool outgoing)
 bool TransitionStore::matchesEndpoint(const GvtFile& file, bool outgoing,
                                       const TrackData& track) const
 {
+    if (file.sourceFormat != TransitionSourceFormat::PortableYaml && track.isAlignedReplacement)
+        return false;
     if (!track.songId.isEmpty()) {
         const QString bound = endpointSongBinding(file, outgoing);
         if (!bound.isEmpty()) return bound == track.songId;
     }
     const GvtTrackRef& ref = outgoing ? file.from : file.to;
     return transitionTrackMatchReliable(file, ref, track);
+}
+
+QString TransitionStore::preferredAsset(const GvtFile& file, bool outgoing) const
+{
+    return impl_->catalog ? impl_->catalog->preferredAsset(file.id, outgoing) : QString();
+}
+
+bool TransitionStore::setPreferredAssets(const GvtFile& file, const QString& outgoingPath,
+                                        const QString& incomingPath, QString* error)
+{
+    if (error) error->clear();
+    if (!impl_->catalog) {
+        if (error) *error = tr("The local song catalog is unavailable.");
+        return false;
+    }
+    for (bool outgoing : {true, false}) {
+        const auto& path = outgoing ? outgoingPath : incomingPath;
+        if (path.isEmpty()) continue;
+        const auto track = impl_->catalog->assetProfile(path);
+        if (!track || !matchesEndpoint(file, outgoing, *track)) {
+            if (error) *error = tr("The selected audio no longer matches the %1 endpoint. Align it first.")
+                .arg(outgoing ? tr("outgoing") : tr("incoming"));
+            return false;
+        }
+    }
+    return impl_->catalog->setPreferredAssets(file.id, outgoingPath, incomingPath, error);
 }
 
 void TransitionStore::reload()

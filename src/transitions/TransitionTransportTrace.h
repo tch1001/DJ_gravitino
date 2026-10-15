@@ -21,6 +21,10 @@ struct TransitionTransportSpan {
   bool audible = false;
   QString loopId;
   int loopPass = 0;
+  bool previewing = false;
+  bool loopActive = false;
+  double loopStartBeat = 0.0;
+  double loopEndBeat = 0.0;
 };
 
 struct TransitionTransportPosition {
@@ -28,6 +32,10 @@ struct TransitionTransportPosition {
   bool audible = false;
   QString loopId;
   int loopPass = 0;
+  bool previewing = false;
+  bool loopActive = false;
+  double loopStartBeat = 0.0;
+  double loopEndBeat = 0.0;
 };
 
 struct TransitionTransportTrace {

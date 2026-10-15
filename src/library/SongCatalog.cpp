@@ -2,16 +2,19 @@
 // transition documents contain only portable endpoint evidence.
 
 #include "SongCatalog.h"
+#include "AudioAlignment.h"
 #include "../analysis/TrackData.h"
 #include "../transitions/Transition.h"
 
 #include <QDir>
+#include <QCryptographicHash>
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QSaveFile>
+#include <QSet>
 #include <QUuid>
 
 #include <algorithm>
@@ -63,6 +66,10 @@ TrackData trackFromAsset(const QJsonObject& asset)
     track.musicBrainzRecording = asset.value(
         QStringLiteral("musicBrainzRecording")).toString();
     track.bpm = asset.value(QStringLiteral("bpm")).toDouble();
+    track.firstBeatSec = asset.value(QStringLiteral("firstBeatSec")).toDouble();
+    track.canonicalBeatOffset = asset.value(QStringLiteral("canonicalBeatOffset")).toDouble();
+    track.isAlignedReplacement = asset.value("alignment").isObject();
+    track.assetSha256 = asset.value(QStringLiteral("assetSha256")).toString();
     track.durationSec = asset.value(QStringLiteral("durationSec")).toDouble();
     track.audibleDurationSec = asset.value(
         QStringLiteral("audibleDurationSec")).toDouble();
@@ -78,6 +85,7 @@ struct SongCatalog::Impl {
     QString path;
     QJsonObject assets; // absolute path -> local asset record
     QJsonObject bindings; // transition-id:role -> canonical local song id
+    QJsonObject preferredAssets; // transition-id:role -> absolute asset path
     QJsonObject originalRoot; // preserve extension fields on local catalog edits
     std::map<QString, std::vector<CatalogTransitionLink>> graph;
 
@@ -92,6 +100,7 @@ struct SongCatalog::Impl {
         originalRoot = root;
         assets = root.value(QStringLiteral("assets")).toObject();
         bindings = root.value(QStringLiteral("bindings")).toObject();
+        preferredAssets = root.value(QStringLiteral("preferredAssets")).toObject();
     }
 
     bool save(QString* error) const
@@ -105,6 +114,7 @@ struct SongCatalog::Impl {
         root.insert(QStringLiteral("version"), 1);
         root.insert(QStringLiteral("assets"), assets);
         root.insert(QStringLiteral("bindings"), bindings);
+        root.insert(QStringLiteral("preferredAssets"), preferredAssets);
         QSaveFile file(path);
         if (!file.open(QIODevice::WriteOnly)) {
             if (error) *error = file.errorString();
@@ -129,6 +139,28 @@ SongCatalog::SongCatalog(const QString& path)
 
 QString SongCatalog::path() const { return impl_->path; }
 
+bool SongCatalog::isAlignedReplacement(const QString& path) const
+{
+    return impl_->assets.value(normalizedPath(path)).toObject().value("alignment").isObject();
+}
+
+QStringList SongCatalog::alignedAssetsForRoot(const QString& libraryRoot) const
+{
+    const auto prefix = QDir::cleanPath(QFileInfo(libraryRoot).absoluteFilePath()) + '/';
+    QSet<QString> songs;
+    for (auto it = impl_->assets.begin(); it != impl_->assets.end(); ++it)
+        if (it.key().startsWith(prefix)) songs.insert(it.value().toObject().value("songId").toString());
+    songs.remove(QString());
+    QStringList result;
+    for (auto it = impl_->assets.begin(); it != impl_->assets.end(); ++it) {
+        const auto asset = it.value().toObject();
+        const QFileInfo file(it.key());
+        if (asset.value("alignment").isObject() && songs.contains(asset.value("songId").toString()) &&
+            file.isFile() && file.isReadable()) result.append(it.key());
+    }
+    return result;
+}
+
 bool SongCatalog::validateRelocation(const QMap<QString, QString>& paths, QString* error) const
 {
     const auto fail = [error](const QString& message) {
@@ -143,10 +175,11 @@ bool SongCatalog::validateRelocation(const QMap<QString, QString>& paths, QStrin
         if (!document.isObject() || root.value("version").toInt() != 1 ||
             !root.value("assets").isObject() || !root.value("bindings").isObject() ||
             root.value("assets").toObject() != impl_->assets ||
-            root.value("bindings").toObject() != impl_->bindings)
-            return fail("The song catalog changed outside Gravitino or is unreadable. Restart before moving songs.");
-    } else if (!impl_->assets.isEmpty() || !impl_->bindings.isEmpty()) {
-        return fail("The song catalog is missing. Restore it before moving songs.");
+            root.value("bindings").toObject() != impl_->bindings ||
+            root.value("preferredAssets").toObject() != impl_->preferredAssets)
+            return fail("The song catalog changed outside Gravitino or is unreadable. Restart before changing song bindings or moving songs.");
+    } else if (!impl_->assets.isEmpty() || !impl_->bindings.isEmpty() || !impl_->preferredAssets.isEmpty()) {
+        return fail("The song catalog is missing. Restore it before changing song bindings or moving songs.");
     }
     for (auto it = paths.begin(); it != paths.end(); ++it) {
         if (!impl_->assets.contains(it.value())) continue;
@@ -166,6 +199,7 @@ bool SongCatalog::relocateAssets(const QMap<QString, QString>& paths, QString* e
 {
     if (!validateRelocation(paths, error)) return false;
     const auto before = impl_->assets;
+    const auto preferencesBefore = impl_->preferredAssets;
     // Read root extensions freshly too: only the assets map is being changed.
     QFile file(impl_->path);
     if (file.open(QIODevice::ReadOnly))
@@ -176,8 +210,49 @@ bool SongCatalog::relocateAssets(const QMap<QString, QString>& paths, QString* e
         asset.insert("path", it.value());
         impl_->assets.insert(it.value(), asset);
     }
+    for (auto it = impl_->preferredAssets.begin(); it != impl_->preferredAssets.end(); ++it)
+        if (paths.contains(it.value().toString())) it.value() = paths.value(it.value().toString());
     if (impl_->save(error)) return true;
     impl_->assets = before;
+    impl_->preferredAssets = preferencesBefore;
+    return false;
+}
+
+QString SongCatalog::preferredAsset(const QString& transitionId, bool outgoing) const
+{
+    return impl_->preferredAssets.value(transitionId +
+        (outgoing ? ":outgoing" : ":incoming")).toString();
+}
+
+bool SongCatalog::setPreferredAssets(const QString& transitionId, const QString& outgoingPath,
+                                     const QString& incomingPath, QString* error)
+{
+    if (error) error->clear();
+    if (transitionId.isEmpty()) {
+        if (error) *error = "The transition has no stable identity.";
+        return false;
+    }
+    if (!validateRelocation({}, error)) return false;
+    for (const auto& path : {outgoingPath, incomingPath}) {
+        if (!path.isEmpty() && (!impl_->assets.contains(normalizedPath(path)) ||
+                               !QFileInfo(path).isFile() || !QFileInfo(path).isReadable())) {
+            if (error) *error = "The selected audio file is unavailable or is not in the catalog: " + path;
+            return false;
+        }
+    }
+    const auto before = impl_->preferredAssets;
+    QFile file(impl_->path);
+    if (file.open(QIODevice::ReadOnly))
+        impl_->originalRoot = QJsonDocument::fromJson(file.readAll()).object();
+    const auto set = [&](bool outgoing, const QString& path) {
+        const auto key = transitionId + (outgoing ? ":outgoing" : ":incoming");
+        if (path.isEmpty()) impl_->preferredAssets.remove(key);
+        else impl_->preferredAssets.insert(key, normalizedPath(path));
+    };
+    set(true, outgoingPath);
+    set(false, incomingPath);
+    if (impl_->save(error)) return true;
+    impl_->preferredAssets = before;
     return false;
 }
 
@@ -211,7 +286,7 @@ QString SongCatalog::registerAsset(const TrackData& track, QString* error)
     if (songId.isEmpty())
         songId = QUuid::createUuid().toString(QUuid::WithoutBraces);
 
-    QJsonObject asset;
+    QJsonObject asset = existing; // retain manual alignment provenance/extensions
     asset.insert(QStringLiteral("path"), path);
     asset.insert(QStringLiteral("songId"), songId);
     asset.insert(QStringLiteral("confirmed"), confirmed);
@@ -254,6 +329,80 @@ bool SongCatalog::confirmBinding(const QString& assetPath,
     asset.insert(QStringLiteral("canonicalBeatOffset"), canonicalBeatOffset);
     impl_->assets.insert(path, asset);
     return impl_->save(error);
+}
+
+bool SongCatalog::alignReplacement(const TrackData& reference, const TrackData& replacement,
+                                   const AudioAlignment& alignment,
+                                   const std::vector<CatalogTransitionLink>& endpoints,
+                                   QString* error)
+{
+    const auto fail = [error](const QString& message) {
+        if (error) *error = message;
+        return false;
+    };
+    if (!validateRelocation({}, error)) return false;
+    AudioAlignment checked;
+    if (!calculateAudioAlignment(reference, replacement, alignment.referenceSeconds,
+                                 alignment.replacementSeconds, &checked, error)) return false;
+    const auto refPath = normalizedPath(reference.filePath);
+    const auto newPath = normalizedPath(replacement.filePath);
+    auto ref = impl_->assets.value(refPath).toObject();
+    auto asset = impl_->assets.value(newPath).toObject();
+    const auto song = ref.value("songId").toString();
+    if (refPath == newPath || song.isEmpty() || asset.isEmpty() ||
+        reference.assetSha256.isEmpty() || replacement.assetSha256.isEmpty() ||
+        ref.value("assetSha256").toString() != reference.assetSha256 ||
+        asset.value("assetSha256").toString() != replacement.assetSha256)
+        return fail(QStringLiteral("Audio identity changed or is unregistered. Reload both files before aligning."));
+    const auto previousSong = asset.value("songId").toString();
+    if (previousSong != song) {
+        for (auto it = impl_->bindings.begin(); it != impl_->bindings.end(); ++it)
+            if (it.value().toString() == previousSong)
+                return fail(QStringLiteral("The replacement already has confirmed transitions for a different song. Use a separate file so those bindings remain intact."));
+    }
+    for (const auto& endpoint : endpoints) {
+        const auto existing = songIdForEndpoint(endpoint.transitionId, endpoint.outgoing);
+        if (endpoint.transitionId.isEmpty() || (!existing.isEmpty() && existing != song))
+            return fail(QStringLiteral("A transition binding changed. Reopen alignment before saving."));
+    }
+    QFile file(impl_->path);
+    if (!file.open(QIODevice::ReadOnly)) return fail(QStringLiteral("Cannot back up the song catalog."));
+    const auto bytes = file.readAll();
+    const auto backupDir = QFileInfo(impl_->path).absolutePath() + "/alignment-backups";
+    const auto backupPath = backupDir + "/catalog-" +
+        QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex()) + ".json";
+    QFile prior(backupPath);
+    if (prior.exists()) {
+        if (!prior.open(QIODevice::ReadOnly) || prior.readAll() != bytes)
+            return fail(QStringLiteral("Cannot verify the catalog safety backup."));
+    } else {
+        QSaveFile backup(backupPath);
+        if (!QDir().mkpath(backupDir) || !backup.open(QIODevice::WriteOnly) ||
+            backup.write(bytes) != bytes.size() || !backup.commit())
+            return fail(QStringLiteral("Cannot save the catalog safety backup; no binding was changed."));
+    }
+    const auto oldAssets = impl_->assets;
+    const auto oldBindings = impl_->bindings;
+    impl_->originalRoot = QJsonDocument::fromJson(bytes).object();
+    // Confirm the reference too, so future analysis cannot regroup it.
+    ref.insert("confirmed", true);
+    impl_->assets.insert(refPath, ref);
+    asset.insert("songId", song);
+    asset.insert("confirmed", true);
+    asset.insert("bpm", checked.bpm);
+    asset.insert("firstBeatSec", checked.firstBeatSeconds);
+    asset.insert("canonicalBeatOffset", checked.canonicalBeatOffset);
+    asset.insert("alignment", QJsonObject{{"referencePath", refPath},
+        {"referenceAssetSha256", reference.assetSha256},
+        {"referenceSeconds", checked.referenceSeconds}, {"replacementSeconds", checked.replacementSeconds},
+        {"canonicalBeat", checked.canonicalBeat}, {"bpm", checked.bpm}});
+    impl_->assets.insert(newPath, asset);
+    for (const auto& endpoint : endpoints)
+        impl_->bindings.insert(endpoint.transitionId + (endpoint.outgoing ? ":outgoing" : ":incoming"), song);
+    if (impl_->save(error)) return true;
+    impl_->assets = oldAssets;
+    impl_->bindings = oldBindings;
+    return false;
 }
 
 bool SongCatalog::confirmEndpointBinding(const QString& transitionId,

@@ -44,7 +44,9 @@ struct DeckProjection {
 
 bool sameSpanRun(const TransitionTransportSpan &left,
                  const TransitionTransportSpan &right) {
-  if (left.role != right.role || left.audible != right.audible ||
+  if (left.role != right.role || left.audible != right.audible || left.previewing != right.previewing ||
+      left.loopActive != right.loopActive || left.loopStartBeat != right.loopStartBeat ||
+      left.loopEndBeat != right.loopEndBeat ||
       left.loopId != right.loopId || left.loopPass != right.loopPass ||
       std::fabs(left.transitionEndBeat - right.transitionStartBeat) > kEpsilon)
     return false;
@@ -133,7 +135,8 @@ void advanceDeck(std::vector<TransitionTransportSpan> &output,
                         deck.position,
                         false,
                         {},
-                        0});
+                        0, deck.previewControl != ControlId::Count,
+                        deck.loopActive, deck.loopStart, deck.loopEnd});
     return;
   }
 
@@ -182,7 +185,9 @@ void advanceDeck(std::vector<TransitionTransportSpan> &output,
     const double nextPosition =
         deck.position + (nextCursor - cursor) * sourceRate;
     appendSpan(output, {deck.role, cursor, nextCursor, deck.position,
-                        nextPosition, true, shownLoop, shownPass});
+                        nextPosition, true, shownLoop, shownPass,
+                        deck.previewControl != ControlId::Count,
+                        deck.loopActive, deck.loopStart, deck.loopEnd});
     deck.position = nextPosition;
     cursor = nextCursor;
   }
@@ -452,7 +457,8 @@ TransitionTransportTrace::positionAt(Role role, double transitionBeat) const {
   return TransitionTransportPosition{
       found->sourceStartBeat +
           fraction * (found->sourceEndBeat - found->sourceStartBeat),
-      found->audible, found->loopId, found->loopPass};
+      found->audible, found->loopId, found->loopPass, found->previewing,
+      found->loopActive, found->loopStartBeat, found->loopEndBeat};
 }
 
 std::vector<double>

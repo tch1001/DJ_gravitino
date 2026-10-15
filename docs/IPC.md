@@ -47,7 +47,8 @@ no audio samples. They are saved locally and never uploaded by the app.
 
 `state` exposes both independent workspaces, track identities and effective
 grids, playback positions, mixer/stem/FX values, live phase and transition beat,
-entry enabled/crossed state, incoming decode readiness, routing, MIDI connection
+entry enabled/crossed state, incoming decode readiness, routing (including
+`preparation_shared_with_master` for explicitly shared main/preparation output), MIDI connection
 and pending pickup count, and master/transition recording state.
 
 Live events capture the actual song paths/titles, queued transition identity,

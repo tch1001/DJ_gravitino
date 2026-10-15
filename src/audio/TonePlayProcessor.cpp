@@ -3,6 +3,7 @@
 #include "TonePlayProcessor.h"
 #include "ScratchDsp.h"
 #include "Fx.h"
+#include "Eq.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -25,6 +26,9 @@ struct TonePlayProcessor::State {
     std::unique_ptr<DeckFx> echo, reverb;
     double effectsEndBeat = 0;
     double holdDuck = 1;
+    std::optional<TonePlayFilter> filter;
+    StereoBiquad toneFilter;
+    unsigned filterFrame = 0;
     std::array<Voice, 16> voices{};
     ScratchResampler resampler;
     double anchor = 0, nativeBpm = 120, beat = 0, first = 0, last = 0, gain = 0.7;
@@ -81,6 +85,7 @@ bool TonePlayProcessor::prepare(const TrackData &source, const TonePlayPattern &
     next->gain = p.gain;
     next->root = p.rootNote;
     next->replace = p.replaceOutgoing;
+    if (p.filter && p.filter->enabled) next->filter = p.filter;
     next->first = next->notes.empty() ? 0 : next->notes.front().beat;
     next->last = tonePlayEndBeat(p);
     if (p.effects && p.effects->enabled && !p.notes.empty()) {
@@ -298,6 +303,23 @@ void TonePlayProcessor::render(float *out, float *original, int frames, double p
             s.sustainPosition += rate;
             if (!intro) s.sustainPosition = std::fmod(s.sustainPosition, double(count));
             s.sustainAge += 1;
+        }
+        if (s.filter) {
+            const auto &f = *s.filter;
+            // Fixed sample cadence, independent of callback block size. The
+            // sub-millisecond coefficient steps track a logarithmic sweep.
+            if ((s.filterFrame++ & 15u) == 0) {
+                const double hz = tonePlayFilterHz(f, s.beat);
+                if (f.highPass) s.toneFilter.setHighPass(hz, .7071067811865476);
+                else s.toneFilter.setLowPass(hz, .7071067811865476);
+            }
+            const double wet = std::clamp((s.beat - f.beat) / increment / 240.0, 0.0, 1.0);
+            for (int ch = 0; ch < 2; ++ch) {
+                const float dry = out[frame * 2 + ch];
+                const float filtered = s.toneFilter.process(dry, ch);
+                // Exact bypass before the authored start; 5 ms click-free entry.
+                if (wet > 0) out[frame * 2 + ch] = static_cast<float>(dry + (filtered - dry) * wet);
+            }
         }
         s.beat += increment;
     }

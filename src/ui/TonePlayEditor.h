@@ -47,8 +47,12 @@ class TonePlayEditor final : public QWidget {
     QDoubleSpinBox *crossfade_, *attack_, *release_;
     QComboBox *holdPitch_;
     QCheckBox *glideEnabled_;
-    QComboBox *glidePitch_;
-    QDoubleSpinBox *glideDuration_, *glideDelay_;
+    QComboBox *glidePitch_, *glideCurve_;
+    QDoubleSpinBox *glideDuration_, *glideDelay_, *glideHold_;
+    QLabel *glideSummary_;
+    QCheckBox *filterEnabled_;
+    QComboBox *filterMode_;
+    QDoubleSpinBox *filterBeat_, *filterDuration_, *filterFrom_, *filterTo_;
     QCheckBox *continueVocal_;
     QDoubleSpinBox *continueBeat_;
     QCheckBox *effectsEnabled_;

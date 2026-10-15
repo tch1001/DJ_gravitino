@@ -88,6 +88,7 @@ struct AudioEngine::Impl {
     QString requestedPreparationName;
     QString preparationName;
     std::atomic<bool> separateCueActive{false}, primaryPhonesEnabled{true};
+    std::atomic<bool> sharedPreparation{false};
     std::atomic<AudioPreviewSource*> previewSource {nullptr};
     std::atomic<AudioPreviewSource*> liveProgram {nullptr};
     std::atomic<int> renderReaders {0};
@@ -102,6 +103,7 @@ struct AudioEngine::Impl {
         if (deviceInitialized) ma_device_uninit(&device);
         cueDeviceInitialized = cueDeviceStarted = false;
         separateCueActive.store(false);
+        sharedPreparation.store(false);
         deviceInitialized = deviceStarted = false;
         fourChannelOutput = false;
         outputName.clear();
@@ -267,6 +269,7 @@ struct AudioEngine::Impl {
             ~Reader() { count.fetch_sub(1); }
         } reader(renderReaders);
         auto* program = liveProgram.load();
+        const bool sharedPrep = sharedPreparation.load(std::memory_order_relaxed);
 
         AudioPreviewSource* preview = previewSource.load(
             std::memory_order_seq_cst);
@@ -276,25 +279,31 @@ struct AudioEngine::Impl {
                 while (rendered < frames) {
                     const int chunkFrames = std::min(kScratchFrames,
                                                      frames - rendered);
-                    preview->read(master.data(), chunkFrames);
+                    // Audition always feeds the selected preparation route,
+                    // not only while a live program happens to own MASTER.
+                    preview->read(phones.data(), chunkFrames);
                     if (program) {
-                        std::copy_n(master.data(), chunkFrames*2, phones.data());
                         program->read(master.data(), chunkFrames);
-                        if (feedCueRing) pushCueRing(phones.data(), chunkFrames);
                         if (auto* tap=owner->masterTap.load()) tap->feed(master.data(),chunkFrames);
+                    } else {
+                        // Preserve ordinary (non-live-queue) MASTER audition.
+                        std::copy_n(phones.data(), chunkFrames*2, master.data());
                     }
+                    if (feedCueRing && !sharedPrep) pushCueRing(phones.data(), chunkFrames);
                     for (int frame = 0; frame < chunkFrames; ++frame) {
                         const std::size_t source =
                             static_cast<std::size_t>(frame) * 2U;
                         const std::size_t destination =
                             static_cast<std::size_t>(rendered + frame) *
                             static_cast<std::size_t>(outputChannels);
-                        output[destination] = master[source];
-                        output[destination + 1U] = master[source + 1U];
+                        for (int channel = 0; channel < 2; ++channel)
+                            output[destination + channel] = sharedPrep && program
+                                ? std::clamp(master[source + channel] + phones[source + channel], -1.0f, 1.0f)
+                                : master[source + channel];
                         for (int channel = 2; channel < outputChannels;
                              ++channel)
                             output[destination +
-                                   static_cast<std::size_t>(channel)] = program && primaryPhonesEnabled.load() ? phones[source+channel-2] : 0.0f;
+                                   static_cast<std::size_t>(channel)] = primaryPhonesEnabled.load() ? phones[source+channel-2] : 0.0f;
                     }
                     rendered += chunkFrames;
                 }
@@ -384,14 +393,20 @@ struct AudioEngine::Impl {
                     if (monitorA) cueSample += cueA[sample];
                     if (monitorB) cueSample += cueB[sample];
                     cueSample *= cueBusGain;
-                    // Preparation is the full two-deck mix, including faders;
-                    // channel CUE remains available as a pre-fader override.
-                    const float phoneSample = std::clamp(program && !monitorA && !monitorB
+                    // Preparation always receives the full two-deck mix,
+                    // including faders, even before Live Queue is started.
+                    // Channel CUE remains available as a pre-fader override.
+                    const float phoneSample = std::clamp(!monitorA && !monitorB
                         ? masterSample + headphoneTestSample
                         : std::tanh(cueSample * cueGain) +
                             masterSample * masterGain + headphoneTestSample,
                         -1.0f, 1.0f);
                     phones[sample] = phoneSample;
+                    // Share one hardware stream, not two competing callbacks.
+                    // The recording tap below retains the live program only.
+                    if (sharedPrep)
+                        output[destination + static_cast<std::size_t>(channel)] =
+                            std::clamp(master[sample] + (program ? phoneSample : headphoneTestSample), -1.0f, 1.0f);
                     chunkPhonePeak = std::max(
                         chunkPhonePeak, std::fabs(phoneSample));
                     if (outputChannels >= kFlx4Channels)
@@ -404,7 +419,7 @@ struct AudioEngine::Impl {
             // the hardware callback output. With split MacBook/Bluetooth +
             // FLX4 routing, readCueRing() records the level only after the
             // secondary device callback has copied it into outputs 3/4.
-            if (outputChannels >= kFlx4Channels) {
+            if (outputChannels >= kFlx4Channels || sharedPrep) {
                 const float previousPhonePeak = headphoneSignalPeak.load(
                     std::memory_order_relaxed);
                 headphoneSignalPeak.store(
@@ -414,7 +429,7 @@ struct AudioEngine::Impl {
                     std::memory_order_relaxed);
             }
 
-            if (feedCueRing)
+            if (feedCueRing && !sharedPrep)
                 pushCueRing(phones.data(), chunkFrames);
 
             MasterRecorder* const tap =
@@ -430,6 +445,11 @@ struct AudioEngine::Impl {
 
     bool startFlx4CueDevice()
     {
+        const bool shared = requestedPreparationName == QStringLiteral("__master__") ||
+            (!requestedPreparationName.isEmpty() && requestedPreparationName != QStringLiteral("__muted__") &&
+             requestedPreparationName == outputName);
+        sharedPreparation.store(shared);
+        if (shared) return true;
         if (requestedPreparationName==QStringLiteral("__muted__")) return false;
         if ((fourChannelOutput && requestedPreparationName.isEmpty()) || !contextInitialized)
             return fourChannelOutput && requestedPreparationName.isEmpty();
@@ -791,6 +811,14 @@ void detail::AudioDeviceTestAccess::setOfflineHeadphones(AudioEngine& engine,boo
     engine.impl_->offlineTestHeadphones=available;
 }
 
+void detail::AudioDeviceTestAccess::renderSplitOutput(
+    AudioEngine& engine, float* main, float* prep, int frames)
+{
+    assert(!engine.impl_->deviceInitialized && !engine.impl_->cueDeviceInitialized);
+    engine.impl_->renderMix(main, frames, kMasterChannels, true);
+    engine.impl_->readCueRing(prep, frames, kMasterChannels);
+}
+
 Deck& AudioEngine::deck(int index)
 {
     assert(index >= 0 && index < kNumDecks);
@@ -892,17 +920,15 @@ bool AudioEngine::exclusivePreviewActive() const
 
 bool AudioEngine::headphoneOutputAvailable() const
 {
-    return impl_->offlineTestHeadphones || (impl_->fourChannelOutput && impl_->requestedPreparationName.isEmpty() && impl_->deviceStarted &&
+    return impl_->offlineTestHeadphones || (impl_->sharedPreparation.load() && impl_->deviceStarted &&
+            Impl::deviceIsActive(impl_->device)) || (impl_->fourChannelOutput && impl_->requestedPreparationName.isEmpty() && impl_->deviceStarted &&
             Impl::deviceIsActive(impl_->device)) ||
            impl_->cueOutputActive();
 }
 
 bool AudioEngine::switchPreparationOutput(const QString& name, QString* error)
 {
-    if(!name.isEmpty() && name!=QStringLiteral("__muted__") && name==impl_->outputName) {
-        if(error) *error=QStringLiteral("Choose a preparation output different from the main audio output.");
-        return false;
-    }
+    if (error) error->clear();
     if(impl_->cueDeviceInitialized) ma_device_uninit(&impl_->cueDevice);
     impl_->cueDeviceInitialized=impl_->cueDeviceStarted=false;
     impl_->separateCueActive.store(false);
@@ -933,8 +959,10 @@ bool AudioEngine::switchPreparationOutput(const QString& name, QString* error)
     return true;
 }
 QString AudioEngine::preparationOutputPreference() const { return impl_->requestedPreparationName; }
+bool AudioEngine::preparationSharesMaster() const { return impl_->sharedPreparation.load(); }
 QString AudioEngine::preparationOutputName() const {
     if(impl_->requestedPreparationName==QStringLiteral("__muted__")) return {};
+    if (preparationSharesMaster()) return headphoneOutputAvailable() ? impl_->outputName : QString();
     if(impl_->fourChannelOutput && impl_->requestedPreparationName.isEmpty() && headphoneOutputAvailable())
         return QStringLiteral("FLX4 headphones");
     return impl_->cueOutputActive() ? impl_->preparationName : QString();

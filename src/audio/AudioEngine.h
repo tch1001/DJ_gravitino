@@ -159,13 +159,19 @@ public:
     std::atomic<float> headphoneMix { 0.0f };     // 0 = CUE, 1 = MASTER
 
     bool headphoneOutputAvailable() const;
-    // Separate preparation/cue device: empty = automatic FLX4, "__muted__" = mute.
+    // Preparation/cue: empty = automatic FLX4, "__muted__" = mute,
+    // "__master__" = share the current main output. A matching named device
+    // also shares that stream. Shared audition is audible with the live queue.
+    // With no channel CUE selected, this output carries the full preparation
+    // mix independently of the live-program lease. Ordinary MASTER playback
+    // and recording remain unchanged when no live program owns MASTER.
     bool switchPreparationOutput(const QString& preferredName, QString* error = nullptr);
     QString preparationOutputPreference() const;
     QString preparationOutputName() const;
+    bool preparationSharesMaster() const;
     float headphoneSignalLevel() const;
-    // Low-level diagnostic routed only to the FLX4 phones bus (outputs 3/4).
-    // It never enters MASTER or a transition/master recording.
+    // Diagnostic routed to the selected preparation output, including main
+    // when explicitly shared. Excluded from transition/master recordings.
     void startHeadphoneTest(int milliseconds = 2000);
     QString outputDeviceName() const;
     QString outputDevicePreference() const;
@@ -183,8 +189,9 @@ public:
     // Test/diagnostic path: interleaved MASTER L/R, PHONES L/R.
     void renderOfflineFourChannel(float* out, int frames);
 
-    // Temporarily route a private editor graph to MASTER (or PHONES while a
-    // live program owns MASTER), without advancing/mutating the prep decks.
+    // Temporarily route a private editor graph to the preparation output and,
+    // unless a live program owns MASTER, to MASTER as well. Neither route
+    // advances/mutates the prep decks.
     // Only one editor source may hold this lease. release()
     // waits for an in-flight callback before the source may be destroyed.
     bool acquireExclusivePreview(AudioPreviewSource* source,
@@ -192,9 +199,10 @@ public:
     void releaseExclusivePreview(AudioPreviewSource* source);
     bool exclusivePreviewActive() const;
 
-    // Queue audio alone owns MASTER. Normal decks and editor audition are
-    // sent to the preparation output, never mixed into the program. The cue
-    // output is optional. Losing it mutes preparation, never reroutes to MASTER.
+    // Queue audio owns the recorded program bus. Preparation/editor audition
+    // uses its chosen output; explicitly shared mode sums it into the physical
+    // main output after the recording tap. Losing a separate cue device mutes
+    // preparation and never implicitly switches to shared output.
     bool acquireLiveProgram(AudioPreviewSource* source, QString* error = nullptr);
     bool releaseLiveProgram(AudioPreviewSource* source, QString* error = nullptr);
     bool liveProgramActive() const;

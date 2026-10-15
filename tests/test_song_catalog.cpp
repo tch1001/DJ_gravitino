@@ -104,8 +104,26 @@ int main()
     catalog.rebuildTransitionGraph({transition});
     CHECK(catalog.transitionsForSong(undoneSong).empty());
 
+    // Defaults are local, per endpoint, persistent and relocation-aware.
+    CHECK(catalog.setPreferredAssets(transition.id, mp3.filePath, flac.filePath, &error));
+    SongCatalog defaultsReloaded(catalogPath);
+    CHECK(defaultsReloaded.preferredAsset(transition.id, true) == mp3.filePath);
+    CHECK(defaultsReloaded.preferredAsset(transition.id, false) == flac.filePath);
+    const auto movedMp3 = directory.filePath("renamed-song.mp3");
+    CHECK(QFile::rename(mp3.filePath, movedMp3));
+    CHECK(catalog.relocateAssets({{mp3.filePath, movedMp3}}, &error));
+    CHECK(catalog.preferredAsset(transition.id, true) == movedMp3);
+    CHECK(!defaultsReloaded.setPreferredAssets(transition.id, {}, {}, &error));
+    CHECK(error.contains("changed outside")); // stale instances cannot lose newer choices/moves
+    CHECK(catalog.relocateAssets({{movedMp3, mp3.filePath}}, &error));
+    CHECK(QFile::rename(movedMp3, mp3.filePath));
+
     CHECK(QFile::remove(flac.filePath));
     CHECK(catalog.assetsForSong(songId).size() == 1);
+    CHECK(!catalog.setPreferredAssets(transition.id, mp3.filePath, flac.filePath, &error));
+    CHECK(catalog.preferredAsset(transition.id, false) == flac.filePath);
+    CHECK(catalog.setPreferredAssets(transition.id, mp3.filePath, {}, &error));
+    CHECK(catalog.preferredAsset(transition.id, false).isEmpty());
 
     SongCatalog reloaded(catalogPath);
     CHECK(reloaded.songIdForAsset(mp3.filePath) == songId);

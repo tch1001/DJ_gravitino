@@ -12,6 +12,10 @@ struct AudioDeviceTestAccess {
     // Availability seam only; output is still exercised through real offline
     // stereo/four-channel rendering, never the user's sound devices.
     static void setOfflineHeadphones(AudioEngine& engine, bool available);
+    // Run the real primary producer and secondary consumer without devices.
+    // Mirrors a stereo main output plus separately selected stereo headphones.
+    static void renderSplitOutput(AudioEngine& engine, float* main, float* prep,
+                                  int frames);
 };
 }
 }

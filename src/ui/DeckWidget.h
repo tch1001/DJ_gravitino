@@ -11,6 +11,7 @@ class QComboBox;
 class QCheckBox;
 class QDial;
 class QLabel;
+class QLineEdit;
 class QPoint;
 class QPointF;
 class QPushButton;
@@ -67,6 +68,7 @@ protected:
     void mousePressEvent(QMouseEvent*) override;
     void mouseMoveEvent(QMouseEvent*) override;
     void mouseReleaseEvent(QMouseEvent*) override;
+    void wheelEvent(QWheelEvent*) override;
 
 private:
     void applyDrag(const QPointF& position);
@@ -140,10 +142,14 @@ signals:
 public slots:
     void trackChanged();   // call after a track (un)load to refresh labels
 
+protected:
+    bool eventFilter(QObject* watched, QEvent* event) override;
+
 private slots:
     void onBusEvent(const gvt::ControlEvent& e, gvt::Origin origin);
     void refresh();        // ~30 Hz UI poll
     void onTempoSlider(int value);
+    void applyTypedBpm();
 
 private:
     void dispatch(ControlId id, double value = 1.0);
@@ -164,6 +170,7 @@ private:
     void endPadFx(int pad);
     void showPadFeedback(const QString& text);
     void updateTempoRangeUi();
+    void syncBpmUi(bool force = false);
     bool canDragHotCueToPlay(int pad) const;
     void updateHotCuePlayDropTarget(int pad, const QPoint& globalPosition);
     void finishHotCuePlayDrag(int pad, const QPoint& globalPosition);
@@ -179,6 +186,9 @@ private:
     QLabel* titleLabel_ = nullptr;
     QLabel* artistLabel_ = nullptr;
     QLabel* bpmLabel_ = nullptr;
+    QLineEdit* bpmEdit_ = nullptr;
+    TrackDataPtr bpmTrack_;
+    double bpmGrid_ = 0.0;
     QLabel* timeLabel_ = nullptr;
     QLabel* tempoLabel_ = nullptr;
     QPushButton* playBtn_ = nullptr;

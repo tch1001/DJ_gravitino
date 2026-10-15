@@ -2,6 +2,7 @@
 // the export scheduler; live decks support independent control and queue edits.
 #include "SetRenderFixtures.h"
 #include "audio/AudioDeviceTestAccess.h"
+#include "audio/MasterRecorder.h"
 #include "transitions/LiveSetSession.h"
 #include <QCoreApplication>
 #include <QElapsedTimer>
@@ -71,6 +72,53 @@ void preparation_and_editor_audio_never_reach_the_live_program() {
     CHECK(engine.releaseLiveProgram(&program,&error));
 }
 
+void shared_output_auditions_paused_live_without_doubling_or_recording_prep(const QString& root) {
+    ControlBus bus; AudioEngine engine(&bus); Constant program(0),preview(.25f);
+    QString error; float audio[512]{};
+    CHECK(engine.switchPreparationOutput("__master__",&error));
+    CHECK(engine.preparationSharesMaster());
+    auto song=std::make_shared<TrackData>(); song->durationSec=4; song->bpm=120;
+    song->pcm.resize(kSampleRate*8,.2f); engine.deck(0).loadTrack(song);
+    CHECK(engine.acquireLiveProgram(&program,&error)); // paused/stopped live source retains its lease
+    bus.dispatch({0,ControlId::Play,1},Origin::Ui);
+    engine.renderOffline(audio,256);
+    CHECK(audio[200]>.1f && audio[200]<.2f && engine.deck(0).positionSec()>0);
+    const float prep=audio[200];
+    program.value=.125f;
+    engine.renderOffline(audio,256);
+    CHECK(std::fabs(audio[200]-(prep+.125f))<1e-6f); // Resume mixes both only by explicit opt-in.
+    CHECK(engine.switchPreparationOutput("__muted__",&error));
+    engine.renderOffline(audio,256);
+    for(float v:audio) CHECK(v==.125f);
+    CHECK(!engine.preparationSharesMaster());
+    CHECK(engine.switchPreparationOutput("__master__",&error));
+    CHECK(engine.acquireExclusivePreview(&preview,&error));
+    const auto position=engine.deck(0).positionSec();
+    MasterRecorder recorder; const QString path=root+"/shared-recording.wav";
+    CHECK(recorder.start(path,&error)); engine.masterTap.store(&recorder);
+    engine.renderOffline(audio,256);
+    for(float v:audio) CHECK(v==.375f);
+    CHECK(engine.deck(0).positionSec()==position); // Editor doesn't advance prep decks.
+    engine.masterTap.store(nullptr); recorder.stop();
+    std::vector<float> recorded;
+    CHECK(detail::decodeAudioStereo48k(path,recorded,&error)); CHECK(recorded.size()==512);
+    for(float v:recorded) CHECK(std::fabs(v-.125f)<.0001f); // Record the logical live bus, not audition.
+    program.value=0; engine.renderOffline(audio,256);
+    for(float v:audio) CHECK(v==.25f); // Paused queue: only editor is audible.
+    program.value=.9f; engine.renderOffline(audio,256);
+    for(float v:audio) CHECK(v==1.f); // Shared sum is bounded.
+    float four[1024]{}; engine.renderOfflineFourChannel(four,256);
+    for(int i=0;i<256;++i) CHECK(four[i*4]==1.f && four[i*4+2]==0.f);
+    engine.releaseExclusivePreview(&preview);
+    bus.dispatch({0,ControlId::Stop,1},Origin::Ui);
+    CHECK(engine.releaseLiveProgram(&program,&error));
+    bus.dispatch({0,ControlId::Play,1},Origin::Ui);
+    engine.renderOffline(audio,256); CHECK(std::fabs(audio[200]-prep)<1e-6f); // No doubling without live.
+    CHECK(engine.acquireExclusivePreview(&preview,&error));
+    engine.renderOffline(audio,256); for(float v:audio) CHECK(v==.25f);
+    engine.releaseExclusivePreview(&preview);
+}
+
 void stream_audio_matches_export_and_append_preserves_the_accepted_prefix(const SetRenderRequest& request,const QString& root) {
     std::vector<float> streamed;
     SetStreamHooks hooks;
@@ -116,6 +164,15 @@ void realtime_decks_pause_and_finish_without_returning_prep_to_speakers(const Se
     session.pause(true); float out[2048]{};
     engine.renderOffline(out,1024); CHECK(session.elapsedSeconds()==0);
     for(float v:out) CHECK(v==0);
+    CHECK(engine.switchPreparationOutput("__master__",&error));
+    auto prep=std::make_shared<TrackData>(); prep->durationSec=2; prep->bpm=120;
+    prep->pcm.resize(kSampleRate*4,.2f); engine.deck(0).loadTrack(prep);
+    bus.dispatch({0,ControlId::Play,1},Origin::Ui);
+    engine.renderOffline(out,1024);
+    CHECK(out[200]>.1f && engine.deck(0).positionSec()>0);
+    CHECK(session.paused() && session.elapsedSeconds()==0); // Prep PLAY never resumes the live queue.
+    bus.dispatch({0,ControlId::Stop,1},Origin::Ui); engine.deck(0).loadTrack({});
+    CHECK(engine.switchPreparationOutput({},&error));
     session.pause(false);
     QElapsedTimer limit; limit.start(); double squares=0;
     while(session.running() && limit.elapsed()<15000) {
@@ -306,6 +363,7 @@ int main(int argc,char** argv) {
     qputenv("GRAVITINO_CATALOG_PATH",dir.filePath("catalog.json").toUtf8());
     const auto request=setFixtureRequest(dir.path()); CHECK(request.assets.size()==3);
     preparation_and_editor_audio_never_reach_the_live_program();
+    shared_output_auditions_paused_live_without_doubling_or_recording_prep(dir.path());
     stream_audio_matches_export_and_append_preserves_the_accepted_prefix(request,dir.path());
     realtime_decks_pause_and_finish_without_returning_prep_to_speakers(request);
     live_edits_and_later_starts(request);

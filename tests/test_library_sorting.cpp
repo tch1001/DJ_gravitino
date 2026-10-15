@@ -60,6 +60,7 @@ bool scanAndWait(gvt::TrackLibrary& library, const QString& directory,
                          if (++ready >= expected) loop.quit();
                      });
     timeout.start(15000);
+    library.setAutoLoadingPaused(false);
     library.scanFolder(directory);
     loop.exec();
     return ready == expected;

@@ -5,6 +5,7 @@
 #include <QMainWindow>
 #include <atomic>
 class QCheckBox;
+class QAction;
 class QLabel;
 class QLineEdit;
 class QProgressBar;
@@ -41,9 +42,18 @@ private:
     void playRow(int row, bool transition, bool incoming=false);
     void refreshAvailable();
     void refreshQueue();
+    void filterQueue();
     void refreshFadeBoundaries();
     void addTransition(int availableRow, int insertionRow);
     void moveTransition(int sourceRow, int insertionRow);
+    QList<int> selectedQueueRows() const;
+    void selectQueueRows(const QList<int>& rows);
+    bool canRemoveRows(const QList<int>& rows) const;
+    void copyQueueSelection(bool cut);
+    void pasteQueueSelection();
+    void removeQueueSelection();
+    void refreshClipboardActions();
+    void refreshRepeatedSongs(const std::vector<bool>& restartBefore);
     void fromSongList();
     void chooseAssets();
     void prepareStems();
@@ -52,16 +62,24 @@ private:
     TransitionStore* store_;
     StemSeparator* stems_;
     SetRenderRequest request_;
+    SetRenderRequest clipboard_;
+    QString clipboardToken_;
     std::vector<GvtFile> available_;
     QWidget* editing_;
     QLineEdit* title_;
     QLineEdit* search_;
+    QLineEdit* queueSearch_;
+    QLabel* queueSearchCount_;
     QCheckBox* legacy_;
     QCheckBox* keyLock_;
     QTableWidget* availableTable_;
     QTableWidget* queue_;
     QLabel* status_;
     QLabel* suggestions_;
+    QLabel* repeatedSongs_;
+    QAction* cutAction_;
+    QAction* copyAction_;
+    QAction* pasteAction_;
     QProgressBar* progress_;
     QPushButton* export_;
     QPushButton* cancel_;

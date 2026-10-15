@@ -35,6 +35,8 @@ struct SetRenderResult {
 using SetRenderProgress = std::function<void(double, const QString&)>;
 using SetRenderCancel = std::function<bool()>;
 
+// Metadata-only profiles: prefer the saved effective cache grid when its path
+// and asset hash match the catalog; retain catalog arrangement IDs/offsets.
 std::vector<TrackDataPtr> readSetCatalog(const QString& path, QString* error);
 TrackDataPtr setAssetProfile(const TrackData& source);
 // Read-only decoders shared with portrait-video export. Keep saved grids and

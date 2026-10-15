@@ -62,6 +62,7 @@ private slots:
     void updateLoadButtons();
     void updateTransitionButtons();
     void showTransitionContextMenu(const QPoint& pos);
+    void chooseSelectedDefaultAudio();
     void renameSelectedTransition();
     void deleteSelectedTransition();
     void showTransitionGraph();
@@ -82,6 +83,10 @@ private:
     void selectFolder(const QString& path);
     QString chooseDestination(const QString& title, const QString& excluded = {});
     bool allowFileMove();
+    QString alignmentGuardReason() const;
+    void alignReplacementAudio(const QString& path, std::optional<double> transitionBeat = {});
+    void alignTransitionEndpoint(const GvtFile& file, bool outgoing);
+    void chooseDefaultAudio(const GvtFile& file);
     void reportFileOperation(bool success, const QString& error, const QString& message);
 
     TrackLibrary* library_;

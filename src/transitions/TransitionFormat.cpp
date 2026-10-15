@@ -765,6 +765,11 @@ void ensurePortableDefaults(GvtFile& file)
     }
     if (file.tonePlay && !file.requirements.contains("tone-play.v1"))
         file.requirements.append("tone-play.v1");
+    if (file.tonePlay && file.tonePlay->filter && !file.requirements.contains("tone-play-filter.v1"))
+        file.requirements.append("tone-play-filter.v1");
+    if (file.tonePlay && file.tonePlay->sustain && file.tonePlay->sustain->pitchGlide &&
+        file.tonePlay->sustain->pitchGlide->smooth && !file.requirements.contains("tone-play-glide-curve.v1"))
+        file.requirements.append("tone-play-glide-curve.v1");
     if (file.tonePlay && file.tonePlay->vocalsOnly &&
         !file.requirements.contains("tone-play-stem-source.v1"))
         file.requirements.append("tone-play-stem-source.v1");
@@ -998,6 +1003,8 @@ bool transitionParse(const QString& text, GvtFile& out, QString* error,
                                     QStringLiteral("tone-play.v1"),
                                     QStringLiteral("tone-play-sustain.v1"),
                                     QStringLiteral("tone-play-glide.v1"),
+                                    QStringLiteral("tone-play-glide-curve.v1"),
+                                    QStringLiteral("tone-play-filter.v1"),
                                     QStringLiteral("tone-play-glide-delay.v1"),
                                     QStringLiteral("tone-play-vocal-continuation.v1"),
                                     QStringLiteral("tone-play-stem-source.v1"),
@@ -1493,6 +1500,15 @@ bool transitionParse(const QString& text, GvtFile& out, QString* error,
     if (file.tonePlay && file.tonePlay->sustain &&
         !file.requirements.contains("tone-play-sustain.v1")) {
         if (error) *error = "performance.tone_play.sustain requires capability tone-play-sustain.v1";
+        return false;
+    }
+    if (file.tonePlay && file.tonePlay->filter && !file.requirements.contains("tone-play-filter.v1")) {
+        if (error) *error = "performance.tone_play.filter requires capability tone-play-filter.v1";
+        return false;
+    }
+    if (file.tonePlay && file.tonePlay->sustain && file.tonePlay->sustain->pitchGlide &&
+        file.tonePlay->sustain->pitchGlide->smooth && !file.requirements.contains("tone-play-glide-curve.v1")) {
+        if (error) *error = "Smooth pitch glide requires capability tone-play-glide-curve.v1";
         return false;
     }
     if (file.tonePlay && file.tonePlay->vocalsOnly &&

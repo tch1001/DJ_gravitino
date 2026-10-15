@@ -9,6 +9,8 @@
 #include <QDrag>
 #include <QMouseEvent>
 #include <QApplication>
+#include <QAction>
+#include <QClipboard>
 #include <QMenu>
 #include <QDragEnterEvent>
 #include <QDropEvent>
@@ -44,6 +46,10 @@
 
 namespace gvt {
 namespace {
+QString transitionSummary(const GvtFile& file) {
+    const QString songs=file.from.title+" → "+file.to.title;
+    return file.name.isEmpty() ? songs : file.name+'\n'+songs;
+}
 class PreparationOutputCombo final : public QComboBox {
 public:
     using QComboBox::QComboBox;
@@ -51,12 +57,14 @@ public:
     void showPopup() override { if(populate) populate(); QComboBox::showPopup(); }
 };
 constexpr auto queueMime="application/x-gravitino-play-order";
+constexpr auto selectionMime="application/x-gravitino-transition-selection";
 class QueueDragTable final : public QTableWidget {
 public:
     bool available=false;
     int insertionMarker=-1, pressedRow=-1;
     QPoint pressPoint;
     bool internalDragging=false;
+    bool deferredSelection=false;
     QSet<int> fadeBoundaries;
     QSet<int> plannedFadeBoundaries;
     std::function<void(bool,int,int)> dropped;
@@ -69,10 +77,16 @@ protected:
     void mousePressEvent(QMouseEvent* event) override {
         pressedRow=event->button()==Qt::LeftButton ? rowAt(event->position().toPoint().y()) : -1;
         pressPoint=event->position().toPoint(); internalDragging=false;
+        deferredSelection=!available && pressedRow>=0 && event->modifiers()==Qt::NoModifier &&
+            selectionModel()->isRowSelected(pressedRow,{}) && selectionModel()->selectedRows().size()>1;
+        if(deferredSelection) {
+            setCurrentCell(pressedRow,0,QItemSelectionModel::NoUpdate);
+            event->accept(); return;
+        }
         QTableWidget::mousePressEvent(event);
     }
     void mouseMoveEvent(QMouseEvent* event) override {
-        if(!available && pressedRow>=0 && (event->buttons() & Qt::LeftButton)) {
+        if(!available && pressedRow>=0 && event->modifiers()==Qt::NoModifier && (event->buttons() & Qt::LeftButton)) {
             if((event->position().toPoint()-pressPoint).manhattanLength()>=QApplication::startDragDistance()) internalDragging=true;
             if(internalDragging) {
                 insertionMarker=insertionAt(event->position()); viewport()->update();
@@ -86,11 +100,12 @@ protected:
     void mouseReleaseEvent(QMouseEvent* event) override {
         if(internalDragging) {
             const int source=pressedRow, insertion=insertionAt(event->position());
-            internalDragging=false; pressedRow=-1; insertionMarker=-1;
+            internalDragging=false; deferredSelection=false; pressedRow=-1; insertionMarker=-1;
             if(dropped) dropped(false,source,insertion);
             viewport()->update(); event->accept(); return;
         }
-        pressedRow=-1; QTableWidget::mouseReleaseEvent(event);
+        if(deferredSelection && pressedRow>=0) selectRow(pressedRow);
+        deferredSelection=false; pressedRow=-1; QTableWidget::mouseReleaseEvent(event);
     }
     void startDrag(Qt::DropActions) override {
         if(!available || currentRow()<0) return;
@@ -126,12 +141,16 @@ protected:
     void paintEvent(QPaintEvent* event) override {
         QTableWidget::paintEvent(event);
         QPainter fadePainter(viewport()); fadePainter.setPen(QPen(QColor(205,75,75,95),1));
-        for(int row:fadeBoundaries) if(row>=0 && row<rowCount())
+        for(int row:fadeBoundaries) if(row>=0 && row<rowCount() && !isRowHidden(row))
             fadePainter.drawLine(0,visualItemRect(item(row,0)).top(),viewport()->width(),visualItemRect(item(row,0)).top());
         fadePainter.end();
         if(insertionMarker<0) return;
-        const int y=rowCount()==0 ? 2 : insertionMarker>=rowCount()
-            ? visualItemRect(item(rowCount()-1,0)).bottom()+1 : visualItemRect(item(insertionMarker,0)).top();
+        int y=2;
+        for(int row=0;row<rowCount();++row) {
+            if(isRowHidden(row)) continue;
+            if(row>=insertionMarker) { y=visualItemRect(item(row,0)).top(); break; }
+            y=visualItemRect(item(row,0)).bottom()+1;
+        }
         QPainter painter(viewport()); painter.setPen(QPen(QColor(82,226,207),3));
         painter.drawLine(0,y,viewport()->width(),y);
     }
@@ -166,7 +185,8 @@ SetRenderWindow::SetRenderWindow(TrackLibrary* library,TransitionStore* store,St
     auto* split=new QSplitter(Qt::Horizontal,editing_);
     auto* availableHost=new QWidget(split); auto* left=new QVBoxLayout(availableHost); left->setContentsMargins(0,0,0,0);
     suggestions_=new QLabel(tr("AVAILABLE TRANSITIONS · double-click or drag to add"),availableHost);
-    suggestions_->setObjectName("setSuggestions"); suggestions_->setWordWrap(true); left->addWidget(suggestions_);
+    suggestions_->setObjectName("setSuggestions"); suggestions_->setWordWrap(true);
+    suggestions_->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred); left->addWidget(suggestions_);
     search_=new QLineEdit(availableHost); search_->setObjectName("setTransitionSearch");
     search_->setPlaceholderText(tr("Search transitions or songs…")); search_->setClearButtonEnabled(true); left->addWidget(search_);
     legacy_=new QCheckBox(tr("Include legacy .gvt copies"),availableHost); left->addWidget(legacy_);
@@ -175,16 +195,47 @@ SetRenderWindow::SetRenderWindow(TrackLibrary* library,TransitionStore* store,St
     availableTable_->horizontalHeader()->setSectionResizeMode(0,QHeaderView::Stretch);
     availableTable_->setEditTriggers(QAbstractItemView::NoEditTriggers);
     availableTable_->setSelectionBehavior(QAbstractItemView::SelectRows);
+    availableTable_->setWordWrap(false);
+    availableTable_->setTextElideMode(Qt::ElideMiddle);
     availableTable_->setSelectionMode(QAbstractItemView::SingleSelection); left->addWidget(availableTable_,1);
     auto* queueHost=new QWidget(split); auto* right=new QVBoxLayout(queueHost); right->setContentsMargins(8,0,0,0);
     right->addWidget(new QLabel(tr("PLAY ORDER"),queueHost));
+    queueSearch_=new QLineEdit(queueHost); queueSearch_->setObjectName("setQueueSearch");
+    queueSearch_->setPlaceholderText(tr("Search live queue…"));
+    queueSearch_->setAccessibleName(tr("Search live queue"));
+    queueSearch_->setToolTip(tr("Find a transition by its name or either song. Your full play order stays unchanged."));
+    queueSearch_->setClearButtonEnabled(true); right->addWidget(queueSearch_);
+    queueSearchCount_=new QLabel(queueHost); queueSearchCount_->setObjectName("setQueueSearchCount");
+    right->addWidget(queueSearchCount_);
     queue_=new QueueDragTable(false,queueHost); queue_->setObjectName("setQueue"); queue_->setColumnCount(1);
-    queue_->setHorizontalHeaderLabels({tr("Songs · drag to rearrange · right-click to play or replace")});
+    queue_->setHorizontalHeaderLabels({tr("Transition · drag to rearrange · right-click to play or replace")});
     queue_->horizontalHeader()->setSectionResizeMode(0,QHeaderView::Stretch);
+    queue_->setWordWrap(false);
+    queue_->setTextElideMode(Qt::ElideMiddle);
 
     queue_->setEditTriggers(QAbstractItemView::NoEditTriggers); queue_->setSelectionBehavior(QAbstractItemView::SelectRows);
-    queue_->setSelectionMode(QAbstractItemView::SingleSelection); right->addWidget(queue_,1);
+    queue_->setSelectionMode(QAbstractItemView::ExtendedSelection); right->addWidget(queue_,1);
+    auto* selectionHelp=new QLabel(tr("Shift-click a range · ⌘/Ctrl-click individual entries · paste after selection"),queueHost);
+    selectionHelp->setWordWrap(true); right->addWidget(selectionHelp);
+    const auto clipboardAction=[this](const QString& label,const QString& name,QKeySequence::StandardKey key) {
+        auto* action=new QAction(label,queue_); action->setObjectName(name);
+        action->setShortcuts(key); action->setShortcutContext(Qt::WidgetWithChildrenShortcut);
+        queue_->addAction(action); return action;
+    };
+    cutAction_=clipboardAction(tr("Cut"),"setCut",QKeySequence::Cut);
+    copyAction_=clipboardAction(tr("Copy"),"setCopy",QKeySequence::Copy);
+    pasteAction_=clipboardAction(tr("Paste"),"setPaste",QKeySequence::Paste);
+    connect(cutAction_,&QAction::triggered,this,[this]{copyQueueSelection(true);});
+    connect(copyAction_,&QAction::triggered,this,[this]{copyQueueSelection(false);});
+    connect(pasteAction_,&QAction::triggered,this,&SetRenderWindow::pasteQueueSelection);
+    connect(QApplication::clipboard(),&QClipboard::dataChanged,this,&SetRenderWindow::refreshClipboardActions);
     auto* order=new QHBoxLayout;
+    for(auto* action:{cutAction_,copyAction_,pasteAction_}) {
+        auto* button=new QPushButton(action->text(),queueHost); order->addWidget(button);
+        button->setToolTip(action->shortcut().toString(QKeySequence::NativeText));
+        connect(button,&QPushButton::clicked,action,&QAction::trigger);
+        connect(action,&QAction::changed,button,[button,action]{button->setEnabled(action->isEnabled());});
+    }
     auto* remove=new QPushButton(tr("Remove"),queueHost); remove->setObjectName("setRemove"); order->addWidget(remove);
     auto* assets=new QPushButton(tr("Audio files…"),queueHost); order->addWidget(assets);
     right->addLayout(order); split->setSizes({380,760}); editLayout->addWidget(split,1);
@@ -192,6 +243,10 @@ SetRenderWindow::SetRenderWindow(TrackLibrary* library,TransitionStore* store,St
     keyLock_=new QCheckBox(tr("Preserve musical pitch (key lock)"),editing_); keyLock_->setChecked(true); options->addWidget(keyLock_);
     prepare_=new QPushButton(tr("Prepare missing stems"),editing_); prepare_->setObjectName("setPrepareMissingStems"); prepare_->hide(); options->addWidget(prepare_); options->addStretch();
     editLayout->addLayout(options); layout->addWidget(editing_,1);
+    repeatedSongs_=new QLabel(central); repeatedSongs_->setObjectName("setRepeatedSongs");
+    repeatedSongs_->setTextFormat(Qt::PlainText); repeatedSongs_->setWordWrap(true);
+    repeatedSongs_->setStyleSheet("color:#ff7078; font-weight:600;");
+    repeatedSongs_->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred); layout->addWidget(repeatedSongs_);
     status_=new QLabel(central); status_->setObjectName("setStatus"); status_->setWordWrap(true);
     status_->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred); layout->addWidget(status_);
     progress_=new QProgressBar(central); progress_->setRange(0,1000); progress_->setValue(0); layout->addWidget(progress_);
@@ -208,6 +263,12 @@ SetRenderWindow::SetRenderWindow(TrackLibrary* library,TransitionStore* store,St
         for(int i=0;i<availableTable_->rowCount();++i) availableTable_->setRowHidden(i,!availableTable_->item(i,0)->toolTip().contains(query,Qt::CaseInsensitive));
     });
     connect(legacy_,&QCheckBox::toggled,this,&SetRenderWindow::refreshAvailable);
+    connect(queueSearch_,&QLineEdit::textChanged,this,[this] {
+        filterQueue(); refreshAvailable(); refreshClipboardActions();
+        for(int row=0;row<queue_->rowCount();++row) if(!queue_->isRowHidden(row)) {
+            queue_->scrollToItem(queue_->item(row,0)); break;
+        }
+    });
     const auto owner=QUuid::createUuid().toString();
     availableTable_->setProperty("queueDragOwner",owner); queue_->setProperty("queueDragOwner",owner);
     static_cast<QueueDragTable*>(queue_)->dropped=[this](bool available,int row,int insertion) {
@@ -216,11 +277,15 @@ SetRenderWindow::SetRenderWindow(TrackLibrary* library,TransitionStore* store,St
     connect(availableTable_,&QTableWidget::cellDoubleClicked,this,[this](int row,int) {
         addTransition(row,queue_->currentRow()<0 ? queue_->rowCount() : queue_->currentRow()+1);
     });
-    connect(queue_,&QTableWidget::itemSelectionChanged,this,&SetRenderWindow::refreshAvailable);
+    connect(queue_,&QTableWidget::itemSelectionChanged,this,[this]{refreshAvailable(); refreshClipboardActions();});
+    connect(queue_,&QTableWidget::currentCellChanged,this,[this]{refreshAvailable();});
     queue_->setContextMenuPolicy(Qt::CustomContextMenu);
     connect(queue_,&QWidget::customContextMenuRequested,this,[this](const QPoint& point) {
         const int row=queue_->indexAt(point).row(); if(row<0) return;
-        queue_->selectRow(row); QMenu menu(this);
+        if(!queue_->selectionModel()->isRowSelected(row,{})) queue_->selectRow(row);
+        queue_->setCurrentCell(row,0,QItemSelectionModel::NoUpdate);
+        QMenu menu(this);
+        menu.addAction(cutAction_); menu.addAction(copyAction_); menu.addAction(pasteAction_); menu.addSeparator();
         if(live_) {
             menu.addAction(tr("Play from this song"),this,[this,row]{playRow(row,false);});
             menu.addAction(tr("Play this transition now"),this,[this,row]{playRow(row,true);});
@@ -231,17 +296,10 @@ SetRenderWindow::SetRenderWindow(TrackLibrary* library,TransitionStore* store,St
             if(live_ && live_->running() && row<live_->lockedTransitions()) { status_->setText(tr("This transition is already playing. Choose an upcoming entry.")); return; }
             const auto previous=request_; request_.transitions[row]=available_[source]; request_.assetPaths.clear(); commitEdit(previous);
         });
-        replace->setEnabled(availableTable_->currentRow()>=0);
+        replace->setEnabled(selectedQueueRows().size()==1 && availableTable_->currentRow()>=0);
         menu.exec(queue_->viewport()->mapToGlobal(point));
     });
-    connect(remove,&QPushButton::clicked,this,[this] {
-        const int row=queue_->currentRow(); if(row<0 || row>=int(request_.transitions.size())) return;
-        if(live_ && live_->protectedRouting() && row<live_->lockedTransitions()) {
-            status_->setText(tr("This entry has already played or is playing.")); return;
-        }
-        const auto previous=request_; request_.transitions.erase(request_.transitions.begin()+row); request_.assetPaths.clear(); commitEdit(previous);
-        if(queue_->rowCount()) queue_->selectRow(std::min(row,queue_->rowCount()-1));
-    });
+    connect(remove,&QPushButton::clicked,this,&SetRenderWindow::removeQueueSelection);
     connect(assets,&QPushButton::clicked,this,&SetRenderWindow::chooseAssets);
     connect(prepare_,&QPushButton::clicked,this,&SetRenderWindow::prepareStems);
     connect(cancel_,&QPushButton::clicked,this,[this]{cancelled_->store(true); status_->setText(tr("Cancelling safely…"));});
@@ -300,16 +358,33 @@ void SetRenderWindow::enableLiveQueue(LiveSetSession* session) {
     auto* engine=live_->outputEngine();
     preparation->populate=[preparation,engine] {
         const QSignalBlocker blocker(preparation); preparation->clear();
-        preparation->addItem(tr("Automatic · FLX4 headphones when connected"),QString());
+        preparation->addItem(tr("Automatic · FLX4 headphones (otherwise muted)"),QString());
+        preparation->addItem(tr("Same as main output · shared"),QStringLiteral("__master__"));
         preparation->addItem(tr("Muted"),QStringLiteral("__muted__"));
         for(const auto& device:engine->availableOutputDevices())
-            if(device.name!=engine->outputDeviceName()) preparation->addItem(device.name,device.name);
+            preparation->addItem(device.name + (device.name==engine->outputDeviceName() ? tr(" (shared with main)") : QString()),device.name);
         const auto preference=engine->preparationOutputPreference();
         if(preparation->findData(preference)<0) preparation->addItem(preference+tr(" (disconnected)"),preference);
         preparation->setCurrentIndex(preparation->findData(preference));
     };
     preparation->populate();
     preparationRow->addWidget(preparation,1); layout->addLayout(preparationRow);
+    auto* preparationWarning=new QLabel(centralWidget());
+    preparationWarning->setObjectName("liveQueuePreparationWarning");
+    preparationWarning->setWordWrap(true);
+    preparationWarning->setStyleSheet("QLabel { color: #f0b45b; }");
+    layout->addWidget(preparationWarning);
+    const auto updatePreparationWarning=[this,engine,preparationWarning] {
+        const bool shared=engine->preparationSharesMaster();
+        const bool muted=live_->protectedRouting() && !engine->headphoneOutputAvailable();
+        preparationWarning->setText(shared
+            ? tr("Warning: shared output plays live queue and preparation/editor audio together. Pause the live queue to audition edits by themselves.")
+            : tr("Preparation is muted, including after pausing/stopping the queue. Choose Same as main output above, or connect a separate preparation device."));
+        preparationWarning->setVisible(shared || muted);
+    };
+    updatePreparationWarning();
+    connect(engine,&AudioEngine::outputDeviceChanged,this,updatePreparationWarning);
+    connect(live_,&LiveSetSession::changed,this,updatePreparationWarning);
     connect(preparation,&QComboBox::activated,this,[this,preparation,engine] {
         QString error; const auto name=preparation->currentData().toString();
         engine->switchPreparationOutput(name,&error);
@@ -350,13 +425,14 @@ void SetRenderWindow::enableLiveQueue(LiveSetSession* session) {
     });
     connect(livePause_,&QPushButton::clicked,this,[this]{live_->pause(!live_->paused());});
     connect(liveStop_,&QPushButton::clicked,this,[this] {
-        if(QMessageBox::question(this,tr("Stop live music?"),tr("This stops the music on the speakers. Preparation stays isolated."))==QMessageBox::Yes) live_->stop();
+        if(QMessageBox::question(this,tr("Stop live music?"),tr("This stops the live queue. Preparation keeps its selected output."))==QMessageBox::Yes) live_->stop();
     });
     connect(liveLeave_,&QPushButton::clicked,this,[this] {
         if(QMessageBox::question(this,tr("Return to ordinary mixing?"),tr("Stop both preparation decks and editor preview first. After leaving, mouse and controller actions will affect MASTER again."))!=QMessageBox::Yes) return;
         QString error; if(!live_->leave(&error)) QMessageBox::warning(this,tr("Still protected"),error);
     });
     const auto refresh=[this] {
+        refreshClipboardActions();
         const bool protectedRoute=live_->protectedRouting();
         liveStart_->setEnabled(queueReady_ && !watcher_.isRunning());
         liveAppend_->setEnabled(protectedRoute && live_->running());
@@ -413,7 +489,14 @@ bool SetRenderWindow::saveSetTo(const QString& path,QString* error,bool overwrit
     }
     return true;
 }
-void SetRenderWindow::playSelected(bool transition) { playRow(std::max(0,queue_->currentRow()),transition); }
+void SetRenderWindow::playSelected(bool transition) {
+    int row=queue_->currentRow();
+    if(row<0 || queue_->isRowHidden(row)) {
+        for(row=0;row<queue_->rowCount() && queue_->isRowHidden(row);++row) {}
+    }
+    if(row>=queue_->rowCount()) { status_->setText(tr("No transitions match the queue search.")); return; }
+    playRow(row,transition);
+}
 void SetRenderWindow::playRow(int row,bool transition,bool incoming) {
     if(!live_ || watcher_.isRunning()) return;
     if(live_->running()) live_->stop();
@@ -429,21 +512,25 @@ void SetRenderWindow::refreshAvailable() {
     available_.clear();
     for(const auto& f:store_->all()) if(legacy_->isChecked() || f.sourceFormat==TransitionSourceFormat::PortableYaml) available_.push_back(f);
     const int selected=queue_->currentRow();
-    const GvtTrackRef* suggestion=nullptr;
-    if(selected>=0 && selected<int(request_.transitions.size())) suggestion=&request_.transitions[selected].to;
-    else if(!request_.transitions.empty()) suggestion=&request_.transitions.back().to;
+    const GvtFile* suggestion=nullptr;
+    if(selected>=0 && selected<int(request_.transitions.size())) suggestion=&request_.transitions[selected];
+    else if(!request_.transitions.empty()) suggestion=&request_.transitions.back();
     const auto rank=[&](const GvtFile& f) {
-        if(!suggestion) return 2;
-        if(transitionGraphEndpointsMatch(f.from,*suggestion)) return 0;
-        if(transitionGraphEndpointsMatch(f.to,*suggestion)) return 1;
-        return 2;
+        if(!suggestion) return 4;
+        if(transitionGraphEndpointsMatch(f.from,suggestion->to)) return 0;
+        if(transitionGraphEndpointsMatch(f.to,suggestion->from)) return 1;
+        if(transitionGraphEndpointsMatch(f.from,suggestion->from)) return 2;
+        if(transitionGraphEndpointsMatch(f.to,suggestion->to)) return 3;
+        return 4;
     };
     std::stable_sort(available_.begin(),available_.end(),[&](const auto& a,const auto& b) {
         if(rank(a)!=rank(b)) return rank(a)<rank(b);
         return a.name.localeAwareCompare(b.name)<0;
     });
-    suggestions_->setText(suggestion ? tr("From %1 first, then into %1 · double-click or drag to add").arg(suggestion->title)
+    suggestions_->setText(suggestion ? tr("Selected: %1\nY → * · * → X · X → * · * → Y").arg(suggestion->name.isEmpty() ? suggestion->from.title+" → "+suggestion->to.title : suggestion->name)
                                     : tr("AVAILABLE TRANSITIONS · double-click or drag to add"));
+    suggestions_->setToolTip(suggestion ? tr("X = %1\nY = %2\nOther transitions follow these four groups. Double-click or drag to add.")
+        .arg(suggestion->from.title,suggestion->to.title) : QString());
     availableTable_->setRowCount(int(available_.size()));
     availableTable_->setCurrentCell(-1,-1); availableTable_->clearSelection();
     for(int i=0;i<int(available_.size());++i) {
@@ -452,20 +539,25 @@ void SetRenderWindow::refreshAvailable() {
             (f.sourceFormat==TransitionSourceFormat::LegacyGvt ? " [.gvt]" : ""));
         name->setData(Qt::UserRole,rank(f)==0);
         name->setData(Qt::UserRole+1,rank(f));
-        name->setToolTip(f.name+'\n'+f.from.title+" → "+f.to.title); availableTable_->setItem(i,0,name);
+        name->setToolTip(transitionSummary(f)); availableTable_->setItem(i,0,name);
         availableTable_->setRowHidden(i,!name->toolTip().contains(search_->text(),Qt::CaseInsensitive));
         if(!selectedKey.isEmpty() && f.id+f.filePath==selectedKey) availableTable_->selectRow(i);
     }
 }
 void SetRenderWindow::refreshQueue() {
     const QSignalBlocker queueSignals(queue_);
-    const int selected=queue_->currentRow(); queue_->setRowCount(int(request_.transitions.size()));
+    const int selected=queue_->currentRow(); const auto selectedRows=selectedQueueRows();
+    queue_->setRowCount(int(request_.transitions.size()));
     for(int i=0;i<queue_->rowCount();++i) {
         const auto& f=request_.transitions[i];
-        const QStringList values{f.from.title+" → "+f.to.title};
-        for(int j=0;j<1;++j) { auto* item=new QTableWidgetItem(values[j]); item->setToolTip(values[j]); queue_->setItem(i,j,item); }
+        auto* item=new QTableWidgetItem(f.name.isEmpty() ? f.from.title+" → "+f.to.title : f.name);
+        item->setToolTip(transitionSummary(f));
+        queue_->setItem(i,0,item);
     }
-    if(selected>=0 && selected<queue_->rowCount()) queue_->selectRow(selected);
+    queue_->clearSelection();
+    for(int row:selectedRows) if(row<queue_->rowCount())
+        queue_->selectionModel()->select(queue_->model()->index(row,0),QItemSelectionModel::Select|QItemSelectionModel::Rows);
+    if(selected>=0 && selected<queue_->rowCount()) queue_->setCurrentCell(selected,0,QItemSelectionModel::NoUpdate);
     const auto plan=planTransitionSet(snapshot());
     queueReady_=plan.valid();
     export_->setEnabled(plan.valid() && !watcher_.isRunning() && !(live_ && live_->protectedRouting()));
@@ -484,10 +576,11 @@ void SetRenderWindow::refreshQueue() {
         }
         if(!missing.isEmpty()) for(int column=0;column<queue_->columnCount();++column) {
             queue_->item(row,column)->setBackground(QColor(92,58,20));
-            queue_->item(row,column)->setToolTip(tr("Stems not ready: %1").arg(missing.join(", ")));
+            auto* item=queue_->item(row,column);
+            item->setToolTip(item->toolTip()+'\n'+tr("Stems not ready: %1").arg(missing.join(", ")));
         }
         if(row<int(plan.restartBefore.size()) && plan.restartBefore[row])
-            queue_->item(row,0)->setToolTip(tr("Previous song fades out at its end; this outgoing song fades in from the beginning. No overlap."));
+            queue_->item(row,0)->setToolTip(queue_->item(row,0)->toolTip()+'\n'+tr("Previous song fades out at its end; this outgoing song fades in from the beginning. No overlap."));
     }
     status_->setText(plan.valid() ? tr("%1 transitions • %2 songs • approximately %3:%4 • ready to export offline")
         .arg(request_.transitions.size()).arg(plan.tracks.size()).arg(int(plan.estimatedSeconds)/60)
@@ -496,9 +589,26 @@ void SetRenderWindow::refreshQueue() {
     auto* dragTable=static_cast<QueueDragTable*>(queue_); dragTable->plannedFadeBoundaries.clear();
     for(int row=0;row<int(plan.restartBefore.size());++row) if(plan.restartBefore[row]) dragTable->plannedFadeBoundaries.insert(row);
     refreshFadeBoundaries();
+    refreshRepeatedSongs(plan.restartBefore);
     status_->setToolTip((plan.errors+plan.warnings).join('\n'));
     if(liveStart_) liveStart_->setEnabled(plan.valid() && !watcher_.isRunning());
-    refreshAvailable();
+    filterQueue();
+    refreshAvailable(); refreshClipboardActions();
+}
+void SetRenderWindow::filterQueue() {
+    const QString query=queueSearch_->text().trimmed();
+    int visible=0;
+    const QSignalBlocker blocker(queue_);
+    for(int row=0;row<queue_->rowCount();++row) {
+        const bool matches=transitionSummary(request_.transitions[row]).contains(query,Qt::CaseInsensitive);
+        queue_->setRowHidden(row,!matches);
+        if(matches) ++visible;
+        else queue_->selectionModel()->select(queue_->model()->index(row,0),QItemSelectionModel::Deselect|QItemSelectionModel::Rows);
+    }
+    if(queue_->currentRow()>=0 && queue_->isRowHidden(queue_->currentRow()))
+        queue_->setCurrentCell(-1,-1,QItemSelectionModel::NoUpdate);
+    queueSearchCount_->setText(tr("%1 of %2 transitions").arg(visible).arg(queue_->rowCount()));
+    queueSearchCount_->setVisible(!query.isEmpty());
 }
 void SetRenderWindow::refreshFadeBoundaries() {
     auto* table=static_cast<QueueDragTable*>(queue_);
@@ -510,9 +620,9 @@ void SetRenderWindow::refreshFadeBoundaries() {
     for(int row=0;row<queue_->rowCount();++row) {
         auto* item=queue_->item(row,0); if(!item) continue;
         if(boundaries.contains(row) && !table->plannedFadeBoundaries.contains(row))
-            item->setToolTip(tr("Live playback uses a fade-out / fade-in join here because the current song or position cannot chain into this entry."));
+            item->setToolTip(transitionSummary(request_.transitions[row])+'\n'+tr("Live playback uses a fade-out / fade-in join here because the current song or position cannot chain into this entry."));
         else if(previous.contains(row) && !boundaries.contains(row) && !item->text().contains(tr("STEMS NOT READY")))
-            item->setToolTip(item->text());
+            item->setToolTip(transitionSummary(request_.transitions[row]));
     }
     table->fadeBoundaries=std::move(boundaries);
     table->viewport()->update();
@@ -528,20 +638,136 @@ void SetRenderWindow::addTransition(int row,int insertion) {
     // The search found the transition just added. Show the next-song
     // suggestions immediately instead of hiding them behind that old query.
     search_->clear(); availableTable_->setCurrentCell(-1,-1); availableTable_->clearSelection();
-    queue_->selectRow(insertion); availableTable_->scrollToTop();
+    selectQueueRows({insertion}); availableTable_->scrollToTop();
 }
 void SetRenderWindow::moveTransition(int row,int insertion) {
     if(watcher_.isRunning() || row<0 || row>=int(request_.transitions.size())) return;
+    auto rows=selectedQueueRows(); if(!rows.contains(row)) rows={row};
+    if(!canRemoveRows(rows)) { status_->setText(tr("The selection includes an entry that has already played or is playing. Select upcoming entries.")); return; }
     if(live_ && live_->protectedRouting()) {
-        if(row<live_->lockedTransitions()) { status_->setText(tr("This entry has already played or is playing. Drag an upcoming entry.")); return; }
         insertion=std::max(insertion,live_->lockedTransitions());
     }
     insertion=std::clamp(insertion,0,int(request_.transitions.size()));
     const auto previous=request_;
-    auto file=request_.transitions[row]; request_.transitions.erase(request_.transitions.begin()+row);
-    if(insertion>row) --insertion;
-    request_.transitions.insert(request_.transitions.begin()+insertion,std::move(file));
-    request_.assetPaths.clear(); commitEdit(previous); queue_->selectRow(insertion);
+    std::vector<GvtFile> files; for(int selected:rows) files.push_back(request_.transitions[selected]);
+    const int adjusted=insertion-int(std::count_if(rows.begin(),rows.end(),[insertion](int selected){return selected<insertion;}));
+    for(auto it=rows.crbegin();it!=rows.crend();++it) request_.transitions.erase(request_.transitions.begin()+*it);
+    request_.transitions.insert(request_.transitions.begin()+adjusted,files.begin(),files.end());
+    request_.assetPaths.clear(); if(!commitEdit(previous)) return;
+    QList<int> selection; for(int i=0;i<int(files.size());++i) selection << adjusted+i;
+    selectQueueRows(selection);
+}
+QList<int> SetRenderWindow::selectedQueueRows() const {
+    QList<int> rows;
+    for(const auto& index:queue_->selectionModel()->selectedRows())
+        if(!queue_->isRowHidden(index.row())) rows << index.row();
+    std::sort(rows.begin(),rows.end()); return rows;
+}
+void SetRenderWindow::selectQueueRows(const QList<int>& rows) {
+    {
+        const QSignalBlocker blocker(queue_); queue_->clearSelection();
+        queue_->setCurrentCell(-1,-1,QItemSelectionModel::NoUpdate);
+        for(int row:rows) if(row>=0 && row<queue_->rowCount() && !queue_->isRowHidden(row)) {
+            queue_->selectionModel()->select(queue_->model()->index(row,0),QItemSelectionModel::Select|QItemSelectionModel::Rows);
+            if(queue_->currentRow()<0) queue_->setCurrentCell(row,0,QItemSelectionModel::NoUpdate);
+        }
+    }
+    refreshAvailable(); refreshClipboardActions();
+}
+bool SetRenderWindow::canRemoveRows(const QList<int>& rows) const {
+    if(watcher_.isRunning() || rows.isEmpty()) return false;
+    return std::all_of(rows.begin(),rows.end(),[this](int row) {
+        return row>=0 && row<int(request_.transitions.size()) &&
+            !(live_ && live_->protectedRouting() && row<live_->lockedTransitions());
+    });
+}
+void SetRenderWindow::refreshClipboardActions() {
+    const auto rows=selectedQueueRows();
+    cutAction_->setEnabled(canRemoveRows(rows));
+    copyAction_->setEnabled(!rows.isEmpty());
+    const auto* mime=QApplication::clipboard()->mimeData();
+    pasteAction_->setEnabled(!watcher_.isRunning() && !clipboard_.transitions.empty() && mime &&
+        !clipboardToken_.isEmpty() && mime->data(selectionMime)==clipboardToken_.toUtf8() &&
+        request_.transitions.size()+clipboard_.transitions.size()<=200);
+}
+void SetRenderWindow::copyQueueSelection(bool cut) {
+    const auto rows=selectedQueueRows(); if(rows.isEmpty()) return;
+    if(cut && !canRemoveRows(rows)) {
+        status_->setText(tr("The selection includes an entry that has already played or is playing. Select upcoming entries.")); return;
+    }
+    auto copied=snapshot(); copied.transitions.clear(); copied.assetPaths.clear();
+    QStringList names;
+    for(int row:rows) { copied.transitions.push_back(request_.transitions[row]); names << transitionSummary(request_.transitions[row]); }
+    if(cut) {
+        const auto previous=request_;
+        for(auto it=rows.crbegin();it!=rows.crend();++it) request_.transitions.erase(request_.transitions.begin()+*it);
+        request_.assetPaths.clear(); if(!commitEdit(previous)) return;
+        selectQueueRows(queue_->rowCount() ? QList<int>{std::min(rows.front(),queue_->rowCount()-1)} : QList<int>{});
+    }
+    // Keep full recipe snapshots locally; the clipboard token distinguishes
+    // this selection from text copied in another app or another queue window.
+    clipboard_=std::move(copied); clipboardToken_=QUuid::createUuid().toString();
+    auto* mime=new QMimeData; mime->setData(selectionMime,clipboardToken_.toUtf8()); mime->setText(names.join('\n'));
+    QApplication::clipboard()->setMimeData(mime);
+    refreshClipboardActions();
+    status_->setText(cut ? tr("Cut %1 transitions. Select a destination and paste after it.").arg(rows.size())
+                        : tr("Copied %1 transitions. Select a destination and paste after it.").arg(rows.size()));
+}
+void SetRenderWindow::pasteQueueSelection() {
+    refreshClipboardActions(); if(!pasteAction_->isEnabled()) return;
+    const auto rows=selectedQueueRows();
+    int insertion=rows.isEmpty() ? queue_->rowCount() : rows.back()+1;
+    if(live_ && live_->protectedRouting()) insertion=std::max(insertion,live_->lockedTransitions());
+    insertion=std::clamp(insertion,0,int(request_.transitions.size()));
+    const auto previous=request_;
+    request_.transitions.insert(request_.transitions.begin()+insertion,clipboard_.transitions.begin(),clipboard_.transitions.end());
+    for(const auto& asset:clipboard_.assets) if(asset && std::none_of(request_.assets.begin(),request_.assets.end(),
+        [&](const auto& existing){return existing && existing->filePath==asset->filePath;})) request_.assets.push_back(asset);
+    request_.assetPaths.clear(); if(!commitEdit(previous)) return;
+    QList<int> selection; for(int i=0;i<int(clipboard_.transitions.size());++i) selection << insertion+i;
+    selectQueueRows(selection); queue_->scrollToItem(queue_->item(insertion,0));
+}
+void SetRenderWindow::removeQueueSelection() {
+    const auto rows=selectedQueueRows(); if(rows.isEmpty() || watcher_.isRunning()) return;
+    if(!canRemoveRows(rows)) { status_->setText(tr("The selection includes an entry that has already played or is playing. Select upcoming entries.")); return; }
+    const auto previous=request_;
+    for(auto it=rows.crbegin();it!=rows.crend();++it) request_.transitions.erase(request_.transitions.begin()+*it);
+    request_.assetPaths.clear(); if(!commitEdit(previous)) return;
+    selectQueueRows(queue_->rowCount() ? QList<int>{std::min(rows.front(),queue_->rowCount()-1)} : QList<int>{});
+}
+void SetRenderWindow::refreshRepeatedSongs(const std::vector<bool>& restartBefore) {
+    struct Occurrence { GvtTrackRef ref; QSet<int> rows; int group; int plays=1; };
+    std::vector<Occurrence> songs;
+    for(int row=0;row<int(request_.transitions.size());++row) {
+        const auto& file=request_.transitions[row];
+        const bool continuation=row>0 && transitionGraphEndpointsMatch(request_.transitions[row-1].to,file.from) &&
+            !(row<int(restartBefore.size()) && restartBefore[row]);
+        // Retain both endpoint identities when joining a handoff. The outgoing
+        // reference may add aliases needed to recognize a later repeat.
+        if(continuation) songs.push_back({file.from,{row},int(songs.size())-1,0});
+        else songs.push_back({file.from,{row},int(songs.size())});
+        songs.push_back({file.to,{row},int(songs.size())});
+    }
+    // Union identity aliases so old gvfp1 and newer structural references to
+    // the same song are still one group, even through a bridging reference.
+    const auto root=[&songs](int i) { while(songs[i].group!=i) i=songs[i].group; return i; };
+    for(int i=0;i<int(songs.size());++i) for(int j=0;j<i;++j)
+        if(transitionGraphEndpointsMatch(songs[i].ref,songs[j].ref)) songs[root(i)].group=root(j);
+    QStringList warnings;
+    for(int i=0;i<int(songs.size());++i) if(root(i)==i) {
+        int count=0; QSet<int> rows;
+        for(int j=0;j<int(songs.size());++j) if(root(j)==i) { count+=songs[j].plays; rows.unite(songs[j].rows); }
+        if(count<2) continue;
+        auto ordered=rows.values(); std::sort(ordered.begin(),ordered.end()); QStringList rowNames;
+        for(int row:ordered) { rowNames << QString::number(row+1); queue_->item(row,0)->setForeground(QColor("#ff7078")); }
+        const QString warning=tr("%1 (%2 plays; rows %3)").arg(songs[i].ref.title).arg(count).arg(rowNames.join(", "));
+        warnings << warning;
+        for(int row:ordered) queue_->item(row,0)->setToolTip(queue_->item(row,0)->toolTip()+'\n'+tr("Repeated song: %1").arg(warning));
+    }
+    repeatedSongs_->setVisible(!warnings.isEmpty());
+    repeatedSongs_->setText(tr("Repeated songs: %1").arg(warnings.mid(0,3).join(" · "))+
+        (warnings.size()>3 ? tr(" · +%1 more (hover for all)").arg(warnings.size()-3) : QString()));
+    repeatedSongs_->setToolTip(warnings.join('\n'));
 }
 void SetRenderWindow::fromSongList() {
     if(!store_) return;
@@ -579,7 +805,8 @@ void SetRenderWindow::chooseAssets() {
         }
         table->setItem(i,0,new QTableWidgetItem(song));
         auto* combo=new QComboBox(table); for(const auto& t:setAssetCandidates(request_,i)) combo->addItem(t->filePath,t->filePath);
-        if(i<request_.assetPaths.size()) combo->setCurrentIndex(std::max(0,combo->findData(request_.assetPaths[i])));
+        if(i<request_.assetPaths.size() && !request_.assetPaths[i].isEmpty()) combo->setCurrentIndex(std::max(0,combo->findData(request_.assetPaths[i])));
+        else if (plan.tracks[size_t(i)]) combo->setCurrentIndex(std::max(0, combo->findData(plan.tracks[size_t(i)]->filePath)));
         choices.push_back(combo); table->setCellWidget(i,1,combo);
     }
     layout->addWidget(table); auto* buttons=new QDialogButtonBox(QDialogButtonBox::Ok|QDialogButtonBox::Cancel,&dialog); layout->addWidget(buttons);

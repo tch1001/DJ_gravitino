@@ -5,6 +5,10 @@ foreach(t ${TEST_SRCS})
     get_filename_component(name ${t} NAME_WE)
     add_executable(${name} ${t})
     if(name STREQUAL "test_ui_layout" OR name STREQUAL "test_app_ipc" OR name STREQUAL "test_library_analysis_queue" OR
+       name STREQUAL "test_library_folders" OR name STREQUAL "test_library_accessibility" OR name STREQUAL "test_audio_alignment")
+        target_link_libraries(${name} PRIVATE gvtalignment)
+    endif()
+    if(name STREQUAL "test_ui_layout" OR name STREQUAL "test_app_ipc" OR name STREQUAL "test_library_analysis_queue" OR
        name STREQUAL "test_library_folders" OR name STREQUAL "test_library_accessibility" OR
        name STREQUAL "test_transition_video")
         target_link_libraries(${name} PRIVATE gvtvideo)
@@ -32,6 +36,9 @@ foreach(t ${TEST_SRCS})
     elseif(name STREQUAL "test_crossfader_bypass")
         target_sources(${name} PRIVATE ${CMAKE_SOURCE_DIR}/src/ui/MixerWidget.cpp
             ${CMAKE_SOURCE_DIR}/src/ui/Theme.cpp)
+        target_link_libraries(${name} PRIVATE Qt6::Widgets)
+    elseif(name STREQUAL "test_audio_alignment")
+        target_sources(${name} PRIVATE ${CMAKE_SOURCE_DIR}/src/ui/Theme.cpp)
         target_link_libraries(${name} PRIVATE Qt6::Widgets)
     elseif(name STREQUAL "test_set_render_window")
         target_sources(${name} PRIVATE ${CMAKE_SOURCE_DIR}/src/ui/SetRenderWindow.cpp

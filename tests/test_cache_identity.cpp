@@ -86,6 +86,10 @@ struct Fixture {
     }
     bool scan()
     {
+        // Identity/cache checks need a real disk reload. Same-root reopening
+        // now only discovers new paths and deliberately retains ready audio.
+        QTemporaryDir empty;
+        if (library.rootDirectory() == music) library.scanFolder(empty.path());
         QEventLoop loop;
         QTimer timeout;
         timeout.setSingleShot(true);
@@ -95,6 +99,7 @@ struct Fixture {
             done = true;
             loop.quit();
         });
+        library.setAutoLoadingPaused(false);
         library.scanFolder(music);
         timeout.start(10000);
         loop.exec();

@@ -11,8 +11,13 @@ bool tonePlayNeedsVocalStems(const std::optional<TonePlayPattern> &p) {
 }
 double tonePlaySustainPitch(const TonePlaySustain &hold, double elapsedBeats) {
     if (!hold.pitchGlide) return hold.pitch;
-    return hold.pitch + (hold.pitchGlide->toPitch - hold.pitch) *
-        std::clamp((elapsedBeats - hold.pitchGlide->delay) / hold.pitchGlide->duration, 0.0, 1.0);
+    double t = std::clamp((elapsedBeats - hold.pitchGlide->delay) / hold.pitchGlide->duration, 0.0, 1.0);
+    if (hold.pitchGlide->smooth) t = t * t * (3 - 2 * t);
+    return hold.pitch + (hold.pitchGlide->toPitch - hold.pitch) * t;
+}
+double tonePlayFilterHz(const TonePlayFilter &filter, double transitionBeat) {
+    const double t = std::clamp((transitionBeat - filter.beat) / filter.duration, 0.0, 1.0);
+    return filter.fromHz * std::pow(filter.toHz / filter.fromHz, t);
 }
 double tonePlayEndBeat(const TonePlayPattern &pattern) {
     double end = 0;
@@ -45,6 +50,14 @@ bool validateTonePlay(const TonePlayPattern &p, QString *error) {
         return fail("Tone play root must be C1–C7 and gain must be 0–1.");
     if (p.notes.size() > 512)
         return fail("Tone play supports at most 512 notes.");
+    if (p.filter) {
+        const auto &f = *p.filter;
+        for (double v : {f.beat, f.duration, f.fromHz, f.toHz})
+            if (!std::isfinite(v)) return fail("Tone filter values must be finite.");
+        if (f.beat < 0 || f.beat > 16384 || f.duration < 1.0 / 64 || f.duration > 256 ||
+            f.fromHz < 20 || f.fromHz > 20000 || f.toHz < 20 || f.toHz > 20000)
+            return fail("Tone filter needs start 0–16384 beats, length 1/64–256 beats and cutoff 20–20000 Hz.");
+    }
     if (p.effects) {
         const auto &fx = *p.effects;
         for (double v : {fx.echo, fx.reverb, fx.echoBeats, fx.tailBeats, fx.sustainDucking})
@@ -151,6 +164,20 @@ bool parseTonePlay(const QJsonValue &value, std::optional<TonePlayPattern> &resu
         fx.extraYaml = e;
         p.effects = fx;
     }
+    if (o.contains("filter")) {
+        if (!o.value("filter").isObject()) return fail();
+        auto f = o.take("filter").toObject();
+        if (!f.value("enabled").isBool() || !f.value("mode").isString()) return fail();
+        const auto mode = f.take("mode").toString();
+        if (mode != "high_pass" && mode != "low_pass") return fail();
+        for (const char *k : {"at_beat", "duration_beats", "from_hz", "to_hz"})
+            if (!f.value(k).isDouble()) return fail();
+        TonePlayFilter filter;
+        filter.enabled = f.take("enabled").toBool(); filter.highPass = mode == "high_pass";
+        filter.beat = f.take("at_beat").toDouble(); filter.duration = f.take("duration_beats").toDouble();
+        filter.fromHz = f.take("from_hz").toDouble(); filter.toHz = f.take("to_hz").toDouble();
+        filter.extraYaml = f; p.filter = filter;
+    }
     if (o.contains("sustain")) {
         if (!o.value("sustain").isObject()) return fail();
         auto s = o.value("sustain").toObject();
@@ -184,6 +211,12 @@ bool parseTonePlay(const QJsonValue &value, std::optional<TonePlayPattern> &resu
             glide.duration = g.take("duration_beats").toDouble();
             if (g.contains("delay_beats") && !g.value("delay_beats").isDouble()) return fail();
             glide.delay = g.take("delay_beats").toDouble(0);
+            if (g.contains("curve")) {
+                if (!g.value("curve").isString()) return fail();
+                const auto curve = g.take("curve").toString();
+                if (curve != "linear" && curve != "smooth") return fail();
+                glide.smooth = curve == "smooth";
+            }
             glide.extraYaml = g;
             hold.pitchGlide = glide;
         }
@@ -259,6 +292,8 @@ QJsonObject serializeTonePlay(const TonePlayPattern &p) {
             glide["duration_beats"] = s.pitchGlide->duration;
             if (s.pitchGlide->delay != 0) glide["delay_beats"] = s.pitchGlide->delay;
             else glide.remove("delay_beats");
+            if (s.pitchGlide->smooth) glide["curve"] = "smooth";
+            else glide.remove("curve");
             hold["pitch_glide"] = glide;
         } else hold.remove("pitch_glide");
         o["sustain"] = hold;
@@ -272,6 +307,14 @@ QJsonObject serializeTonePlay(const TonePlayPattern &p) {
         e["sustain_ducking"] = fx.sustainDucking;
         o["effects"] = e;
     } else o.remove("effects");
+    if (p.filter) {
+        const auto &f = *p.filter;
+        auto filter = f.extraYaml;
+        filter["enabled"] = f.enabled; filter["mode"] = f.highPass ? "high_pass" : "low_pass";
+        filter["at_beat"] = f.beat; filter["duration_beats"] = f.duration;
+        filter["from_hz"] = f.fromHz; filter["to_hz"] = f.toHz;
+        o["filter"] = filter;
+    } else o.remove("filter");
     return o;
 }
 } // namespace gvt

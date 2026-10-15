@@ -118,6 +118,77 @@ QString controlText(ControlId control)
     return title.join(QLatin1Char(' '));
 }
 
+QString eventControlText(const GvtEvent& event)
+{
+    if (!event.loopId.isEmpty())
+        return event.value >= .5 ? QObject::tr("Arm / trigger loop") : QObject::tr("Release loop pad");
+    return controlText(event.control);
+}
+
+struct LoopStage {
+    Role role;
+    double start, end, source, length;
+    bool playing, previewing, armed;
+    QString ending;
+};
+
+std::vector<LoopStage> loopStages(const GvtFile& file,
+                                  const TransitionTransportTrace& trace,
+                                  double end)
+{
+    std::vector<LoopStage> stages;
+    for (Role role : {Role::FromDeck, Role::ToDeck}) {
+        for (const auto& span : trace.spans(role)) {
+            if (!span.loopActive || span.transitionStartBeat >= end) continue;
+            const double length = span.loopEndBeat - span.loopStartBeat;
+            const bool armed = span.audible && span.sourceEndBeat <= span.loopStartBeat;
+            if (!stages.empty() && stages.back().role == role &&
+                std::abs(stages.back().end - span.transitionStartBeat) < 1e-7 &&
+                stages.back().source == span.loopStartBeat && stages.back().length == length &&
+                stages.back().playing == span.audible && stages.back().previewing == span.previewing && stages.back().armed == armed) {
+                stages.back().end = std::min(end, span.transitionEndBeat);
+            } else {
+                stages.push_back({role, span.transitionStartBeat,
+                    std::min(end, span.transitionEndBeat), span.loopStartBeat, length,
+                    span.audible, span.previewing, armed, {}});
+            }
+        }
+    }
+    for (auto& stage : stages) {
+        stage.ending = QObject::tr("Transition end");
+        if (stage.end < end - 1e-7) {
+            const auto next = trace.positionAt(stage.role, stage.end + 1e-7);
+            stage.ending = next && !next->audible ? QObject::tr("Stopped")
+                : stage.armed ? QObject::tr("Start repeating") : QObject::tr("Next stage");
+            if (next && !next->loopActive) stage.ending = QObject::tr("Continue song");
+        }
+        for (const auto& e : file.events) {
+            if (e.role != stage.role || e.value < .5 || std::abs(e.beat - stage.end) > 1e-7) continue;
+            if (!e.loopId.isEmpty()) stage.ending = QObject::tr("Next loop");
+            else if (e.control == ControlId::LoopExit) stage.ending = QObject::tr("Continue song");
+            else if (e.control == ControlId::LoopHalve) stage.ending = QObject::tr("½ length");
+            else if (e.control == ControlId::LoopDouble) stage.ending = QObject::tr("2× length");
+            else if (e.control == ControlId::Stop) stage.ending = QObject::tr("Stop song");
+        }
+    }
+    std::stable_sort(stages.begin(), stages.end(), [](const auto& a, const auto& b) { return a.start < b.start; });
+    return stages;
+}
+
+bool interruptsLoop(const GvtEvent& e)
+{
+    if (e.control == ControlId::BeatJump) return e.value != 0;
+    if (e.control == ControlId::LoopAuto) return e.value > 0;
+    if (e.value < .5) return !e.cueId.isEmpty() || !e.loopId.isEmpty();
+    return !e.cueId.isEmpty() || !e.loopId.isEmpty() ||
+        e.control == ControlId::Stop || e.control == ControlId::Cue ||
+        e.control == ControlId::LoopExit || e.control == ControlId::LoopIn ||
+        e.control == ControlId::LoopOut || e.control == ControlId::LoopHalve ||
+        e.control == ControlId::LoopDouble || e.control == ControlId::Play ||
+        e.control == ControlId::TempoSync ||
+        (e.control >= ControlId::HotCue1 && e.control <= ControlId::HotCue8);
+}
+
 bool editableTimelineControl(ControlId control)
 {
     switch (control) {
@@ -260,6 +331,15 @@ protected:
 
 private:
     bool eq_ = false;
+};
+
+class LoopBeatSpinBox final : public QDoubleSpinBox {
+public:
+    using QDoubleSpinBox::QDoubleSpinBox;
+protected:
+    QString textFromValue(double value) const override {
+        return locale().toString(value, 'g', QLocale::FloatingPointShortest);
+    }
 };
 
 QByteArray fileHash(const QString& path)
@@ -961,7 +1041,7 @@ void TransitionTimelineView::paintEvent(QPaintEvent* event)
         painter.drawText(QRect(x + 8, actionRect().top() + 4, 115,
                                actionRect().height() - 8),
                          Qt::AlignVCenter,
-                         controlText(event.control));
+                         eventControlText(event));
     }
 
     for (int laneIndex = 0; laneIndex < static_cast<int>(laneList.size()); ++laneIndex) {
@@ -1454,6 +1534,16 @@ TransitionEditorWindow::TransitionEditorWindow(
     connect(document_, &TransitionEditorDocument::dirtyChanged, this,
             [this](bool) { refreshUi(); });
 
+    if (library_) connect(library_, &TrackLibrary::trackReady, this, [this](int) {
+        if ((outgoing_ && incoming_) || (preview_ && preview_->active)) return;
+        const auto& file = document_->file();
+        if (file.id.isEmpty()) return;
+        if (!outgoing_) outgoing_ = resolveTrack(file, true);
+        if (!incoming_) incoming_ = resolveTrack(file, false);
+        timeline_->setTracks(outgoing_, incoming_);
+        refreshUi();
+    });
+
     if (stemSeparator_) {
         connect(stemSeparator_, &StemSeparator::progress, this,
                 [this](const QString& fingerprint, const QString& stage) {
@@ -1558,6 +1648,9 @@ void TransitionEditorWindow::buildUi()
     toolbar->addWidget(new QLabel(tr("  Zoom "), toolbar));
     toolbar->addWidget(zoomOut);
     toolbar->addWidget(zoomIn);
+    auto* quickLoop = toolbar->addAction(tr("+ Loop…"), this, &TransitionEditorWindow::addLoop);
+    quickLoop->setObjectName("transitionEditorAddLoop");
+    quickLoop->setToolTip(tr("Create a song loop with its start and exit actions at the playhead."));
     connect(zoomOut, &QPushButton::clicked, this, [this] {
         if (toneEditor_->isVisible()) toneEditor_->zoom(1.0 / 1.25);
         else timeline_->setPixelsPerBeat(timeline_->pixelsPerBeat() / 1.25);
@@ -1590,6 +1683,7 @@ void TransitionEditorWindow::buildUi()
     auto* workspaceTabs = new QTabWidget(mainSplit);
     workspaceTabs->setObjectName("transitionEditorWorkspace");
     timeline_ = new TransitionTimelineView(document_);
+    timeline_->setSnapBeats(snapCombo_->currentData().toDouble());
     timelineScroll_ = new QScrollArea(workspaceTabs);
     timelineScroll_->setWidget(timeline_);
     timelineScroll_->setWidgetResizable(false);
@@ -1711,6 +1805,7 @@ void TransitionEditorWindow::buildUi()
     auto* outgoingBox = new QGroupBox(tr("Outgoing endpoint"), details);
     auto* outgoingLayout = new QHBoxLayout(outgoingBox);
     outgoingTrackLabel_ = new QLabel(outgoingBox);
+    outgoingTrackLabel_->setObjectName("transitionEditorOutgoingAudio");
     outgoingTrackLabel_->setWordWrap(true);
     auto* changeOutgoing = new QPushButton(tr("Change…"), outgoingBox);
     outgoingLayout->addWidget(outgoingTrackLabel_, 1);
@@ -1719,6 +1814,7 @@ void TransitionEditorWindow::buildUi()
     auto* incomingBox = new QGroupBox(tr("Incoming endpoint"), details);
     auto* incomingLayout = new QHBoxLayout(incomingBox);
     incomingTrackLabel_ = new QLabel(incomingBox);
+    incomingTrackLabel_->setObjectName("transitionEditorIncomingAudio");
     incomingTrackLabel_->setWordWrap(true);
     auto* changeIncoming = new QPushButton(tr("Change…"), incomingBox);
     incomingLayout->addWidget(incomingTrackLabel_, 1);
@@ -1957,6 +2053,71 @@ void TransitionEditorWindow::buildUi()
     connect(autoApplyEventCheck_, &QCheckBox::toggled, this,
             &TransitionEditorWindow::autoApplyEventInspector);
 
+    // The sequence is derived from transport, so length changes and exits are
+    // visible together instead of appearing as unrelated low-level actions.
+    auto* loopsPage = new QWidget(inspectorTabs_);
+    auto* loopsLayout = new QVBoxLayout(loopsPage);
+    auto* loopsIntro = new QLabel(tr("One loop per song at a time. Each row shows a stage of the repeat; outgoing and incoming can loop together."), loopsPage);
+    loopsIntro->setWordWrap(true); loopsIntro->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    loopsLayout->addWidget(loopsIntro);
+    loopSequenceTable_ = new QTableWidget(loopsPage);
+    loopSequenceTable_->setObjectName("transitionEditorLoopSequence");
+    loopSequenceTable_->setColumnCount(5);
+    loopSequenceTable_->setHorizontalHeaderLabels({tr("Song"), tr("From"), tr("Until"), tr("Length"), tr("Then")});
+    loopSequenceTable_->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    loopSequenceTable_->setSelectionBehavior(QAbstractItemView::SelectRows);
+    loopSequenceTable_->setSelectionMode(QAbstractItemView::SingleSelection);
+    loopSequenceTable_->verticalHeader()->hide();
+    loopSequenceTable_->horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);
+    loopSequenceTable_->horizontalHeader()->setStretchLastSection(true);
+    loopsLayout->addWidget(loopSequenceTable_, 1);
+    loopSequenceHelp_ = new QLabel(loopsPage);
+    loopSequenceHelp_->setObjectName("transitionEditorLoopSequenceHelp");
+    loopSequenceHelp_->setWordWrap(true); loopSequenceHelp_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    loopsLayout->addWidget(loopSequenceHelp_);
+    auto* loopForm = new QFormLayout;
+    loopSequenceRole_ = new QComboBox(loopsPage);
+    loopSequenceRole_->setObjectName("transitionEditorLoopSequenceRole");
+    loopSequenceRole_->addItem(tr("Outgoing"), static_cast<int>(Role::FromDeck));
+    loopSequenceRole_->addItem(tr("Incoming"), static_cast<int>(Role::ToDeck));
+    loopSequenceBeat_ = new LoopBeatSpinBox(loopsPage);
+    loopSequenceBeat_->setObjectName("transitionEditorLoopSequenceBeat");
+    loopSequenceBeat_->setDecimals(15); loopSequenceBeat_->setRange(0, 16384);
+    loopForm->addRow(tr("Song to change"), loopSequenceRole_);
+    loopForm->addRow(tr("At transition beat"), loopSequenceBeat_);
+    loopsLayout->addLayout(loopForm);
+    auto* sequenceButtons = new QHBoxLayout;
+    auto* sequenceAdd = new QPushButton(tr("+ Loop…"), loopsPage);
+    sequenceAdd->setObjectName("transitionEditorSequenceAddLoop");
+    auto* half = new QPushButton(tr("½ length"), loopsPage);
+    half->setObjectName("transitionEditorLoopHalf");
+    auto* twice = new QPushButton(tr("2× length"), loopsPage);
+    twice->setObjectName("transitionEditorLoopDouble");
+    auto* exit = new QPushButton(tr("Exit loop"), loopsPage);
+    exit->setObjectName("transitionEditorLoopExit");
+    for (auto* button : {sequenceAdd, half, twice, exit}) sequenceButtons->addWidget(button);
+    loopsLayout->addLayout(sequenceButtons);
+    auto* sequenceHint = new QLabel(tr("From / Until are transition beats. Length is song beats. Choose a time, then add a loop or change the active loop. Every change has Undo."), loopsPage);
+    sequenceHint->setWordWrap(true); sequenceHint->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    loopsLayout->addWidget(sequenceHint);
+    loopsTabIndex_ = inspectorTabs_->addTab(loopsPage, tr("Loop sequence"));
+    auto* sequenceAction = toolbar->addAction(tr("Loop sequence"), this, [this] { inspectorTabs_->setCurrentIndex(loopsTabIndex_); });
+    sequenceAction->setObjectName("transitionEditorShowLoopSequence");
+    connect(sequenceAdd, &QPushButton::clicked, this, [this] {
+        showLoopDialog(static_cast<Role>(loopSequenceRole_->currentData().toInt()), loopSequenceBeat_->value());
+    });
+    connect(half, &QPushButton::clicked, this, [this] { changeLoopLength(ControlId::LoopHalve); });
+    connect(twice, &QPushButton::clicked, this, [this] { changeLoopLength(ControlId::LoopDouble); });
+    connect(exit, &QPushButton::clicked, this, [this] { changeLoopLength(ControlId::LoopExit); });
+    connect(timeline_, &TransitionTimelineView::playheadChanged, loopSequenceBeat_, &QDoubleSpinBox::setValue);
+    connect(loopSequenceTable_, &QTableWidget::currentCellChanged, this, [this](int row) {
+        if (refreshing_ || row < 0 || !loopSequenceTable_->item(row, 0)) return;
+        const auto* item = loopSequenceTable_->item(row, 0);
+        loopSequenceRole_->setCurrentIndex(loopSequenceRole_->findData(item->data(Qt::UserRole)));
+        loopSequenceBeat_->setValue(item->data(Qt::UserRole + 1).toDouble());
+        loopSequenceHelp_->setText(item->toolTip());
+    });
+
     // Semantic cues, loops and timeline labels.
     auto* performancePage = new QWidget(inspectorTabs_);
     auto* performanceLayout = new QVBoxLayout(performancePage);
@@ -2010,7 +2171,8 @@ void TransitionEditorWindow::buildUi()
             &TransitionEditorWindow::applyDefinitionPosition);
     auto* definitionButtons = new QHBoxLayout;
     auto* addCueButton = new QPushButton(tr("+ Cue"), performancePage);
-    auto* addLoopButton = new QPushButton(tr("+ Loop"), performancePage);
+    auto* addLoopButton = new QPushButton(tr("+ Loop…"), performancePage);
+    addLoopButton->setObjectName("transitionEditorAddLoopButton");
     auto* addLabelButton = new QPushButton(tr("+ Label"), performancePage);
     auto* deleteDefinition = new QPushButton(tr("Delete"), performancePage);
     auto* applyDefinitions = new QPushButton(tr("Apply table"), performancePage);
@@ -2350,6 +2512,20 @@ TrackDataPtr TransitionEditorWindow::resolveTrack(const GvtFile& file,
                                                   bool outgoing) const
 {
     TrackDataPtr best;
+    const QString preferred = store_ ? store_->preferredAsset(file, outgoing) : QString();
+    if (library_ && !preferred.isEmpty() && QFileInfo(preferred).isReadable()) {
+        for (int row = 0; row < library_->trackCount(); ++row) {
+            if (library_->pathAt(row) != preferred) continue;
+            const auto profile = library_->profileAt(row);
+            if (!profile || !store_->matchesEndpoint(file, outgoing, *profile)) break;
+            if (const auto ready = library_->trackAt(row)) return ready;
+            // Do not silently audition a different encode while the chosen
+            // default is queued. trackReady will attach the prepared audio.
+            if (library_->index(row, 5).data(TrackLibrary::AnalysisErrorRole).toString().isEmpty())
+                library_->prioritizeAnalysis(row);
+            return {};
+        }
+    }
     int bestQuality = static_cast<int>(MatchQuality::None);
     const auto consider = [&](const TrackDataPtr& track) {
         if (!track) return;
@@ -2360,7 +2536,10 @@ TrackDataPtr TransitionEditorWindow::resolveTrack(const GvtFile& file,
         if (!matches) return;
         const int quality = static_cast<int>(
             matchTrack(outgoing ? file.from : file.to, *track));
-        if (!best || quality > bestQuality) {
+        const bool isPreferred = !preferred.isEmpty() && track->filePath == preferred;
+        const bool bestPreferred = best && !preferred.isEmpty() && best->filePath == preferred;
+        if (!best || (isPreferred && !bestPreferred) ||
+            (isPreferred == bestPreferred && quality > bestQuality)) {
             best = track;
             bestQuality = quality;
         }
@@ -2614,6 +2793,7 @@ void TransitionEditorWindow::refreshUi()
             : tr("legacy/live controls, not a complete saved snapshot")));
     rebuildEventTable();
     rebuildPerformanceDefinitions();
+    rebuildLoopSequence();
     rebuildInitialStateTable();
     fieldsEditor_->setDocument(file);
     updateEventInspector();
@@ -2726,7 +2906,7 @@ void TransitionEditorWindow::rebuildEventTable()
         eventTable_->setRowHidden(row, !transitionEventIsExecutable(event));
         if (!transitionEventIsExecutable(event)) continue;
         const QString reference = !event.cueId.isEmpty() ? event.cueId : event.loopId;
-        const QString control = controlText(event.control) +
+        const QString control = eventControlText(event) +
             (reference.isEmpty() ? QString() : QStringLiteral(" • ") + reference);
         const QStringList values {QString::number(event.beat, 'f', 3),
                                   roleText(event.role), control,
@@ -2942,7 +3122,8 @@ void TransitionEditorWindow::updateEditingHelp()
             .arg(event.cueId));
     else if (!event.loopId.isEmpty())
         eventMeaningLabel_->setText(tr("This action uses saved loop “%1”. WHEN schedules the gesture; "
-            "the loop's source IN/OUT beats determine which audio repeats.").arg(event.loopId));
+            "the loop's source IN/OUT beats determine which audio repeats. While playing, a loop pad only arms "
+            "the section and waits for Loop IN. To jump there at a chosen time, use + Loop → Jump to Loop IN.").arg(event.loopId));
     else if (event.control == ControlId::Play && event.role == Role::ToDeck)
         eventMeaningLabel_->setText(tr("Incoming PLAY launches from song beat %1, unless a held cue "
             "is already playing (then PLAY latches it). Edit that source in Transition details.")
@@ -3325,35 +3506,263 @@ void TransitionEditorWindow::addCue()
 
 void TransitionEditorWindow::addLoop()
 {
-    bool accepted = false;
-    const QString side = QInputDialog::getItem(
-        this, tr("Add transition loop"), tr("Endpoint"),
-        {tr("Outgoing"), tr("Incoming")}, 1, false, &accepted);
-    if (!accepted) return;
-    const Role role = side == tr("Outgoing") ? Role::FromDeck : Role::ToDeck;
-    const QString prefix = role == Role::FromDeck ? QStringLiteral("outgoing-loop")
-                                                   : QStringLiteral("incoming-loop");
-    QString id = prefix;
-    std::set<QString> used;
-    for (const TransitionHotCue& cue : document_->file().transitionCues) used.insert(cue.id);
-    for (const TransitionSavedLoop& loop : document_->file().transitionLoops) used.insert(loop.id);
-    for (int suffix = 2; used.contains(id); ++suffix)
-        id = prefix + QLatin1Char('-') + QString::number(suffix);
-    TransitionSavedLoop loop;
-    loop.id = id;
-    loop.role = role;
-    loop.startTrackBeat = (role == Role::FromDeck ? document_->file().anchorFromBeat
-                                                  : document_->file().anchorToBeat) +
-                          timeline_->playheadBeat();
-    loop.endTrackBeat = loop.startTrackBeat + 4.0;
-    loop.label = tr("New loop");
-    loop.purpose = QStringLiteral("saved-loop");
-    loop.color = QStringLiteral("#e8a13a");
-    document_->mutate(tr("Add transition loop"), [loop](GvtFile& file) {
-        file.transitionLoops.push_back(loop);
-        if (!file.requirements.contains(QStringLiteral("temporary-loops.v1")))
-            file.requirements.append(QStringLiteral("temporary-loops.v1"));
+    showLoopDialog(Role::FromDeck, timeline_->playheadBeat());
+}
+
+void TransitionEditorWindow::rebuildLoopSequence()
+{
+    if (!loopSequenceTable_) return;
+    const QSignalBlocker blocker(loopSequenceTable_);
+    const auto& file = document_->file();
+    const double end = document_->effectiveEndBeat();
+    const auto trace = buildTransitionTransportTrace(file, outgoing_, incoming_, end + 1);
+    const auto stages = loopStages(file, trace, end);
+    loopSequenceTable_->setRowCount(static_cast<int>(stages.size()));
+    for (int row = 0; row < static_cast<int>(stages.size()); ++row) {
+        const auto& s = stages[row];
+        QString detail = tr("%1: repeat song beats %2 → %3. Transition %4 → %5.")
+            .arg(roleText(s.role)).arg(s.source, 0, 'g', 10).arg(s.source + s.length, 0, 'g', 10)
+            .arg(s.start, 0, 'g', 10).arg(s.end, 0, 'g', 10);
+        if (s.previewing) detail += tr(" Held preview: add PLAY before releasing the pad to keep the song running.");
+        if (s.armed) detail += tr(" Armed: the song is still approaching Loop IN; repetition begins on arrival.");
+        if (!s.playing) detail += tr(" Transport is stopped; this loop is silent.");
+        const QStringList values {roleText(s.role), QString::number(s.start, 'f', 3),
+            QString::number(s.end, 'f', 3), QString::number(s.length, 'g', 5), s.ending};
+        for (int col = 0; col < values.size(); ++col) {
+            auto* item = new QTableWidgetItem(values[col]); item->setToolTip(detail);
+            item->setData(Qt::UserRole, static_cast<int>(s.role));
+            item->setData(Qt::UserRole + 1, s.start);
+            loopSequenceTable_->setItem(row, col, item);
+        }
+    }
+    loopSequenceHelp_->setText(stages.empty()
+        ? tr("No scheduled loops. Use + Loop to choose a section and how long to repeat it.")
+        : tr("Select a row to inspect its source section. For a build-up, shorten the active loop with ½ length instead of adding overlapping loops."));
+}
+
+void TransitionEditorWindow::changeLoopLength(ControlId control)
+{
+    if (preview_->active || previewPaused_) endPreview(false);
+    const Role role = static_cast<Role>(loopSequenceRole_->currentData().toInt());
+    const double beat = loopSequenceBeat_->value();
+    const auto trace = buildTransitionTransportTrace(document_->file(), outgoing_, incoming_,
+        std::max(document_->effectiveEndBeat(), beat + 1));
+    const auto position = trace.positionAt(role, beat);
+    if (!position || !position->loopActive) {
+        loopSequenceHelp_->setText(tr("There is no active %1 loop at beat %2. Choose a time inside a loop first.")
+            .arg(roleText(role).toLower()).arg(beat, 0, 'g', 10));
+        return;
+    }
+    document_->mutate(tr("%1 at beat %2").arg(controlText(control)).arg(beat, 0, 'g', 10), [=](GvtFile& file) {
+        file.events.push_back({beat, role, control, 1, Curve::Step});
+        std::stable_sort(file.events.begin(), file.events.end(), [](const auto& a, const auto& b) { return a.beat < b.beat; });
+        if (file.endBeat < beat) file.endBeat = beat;
     });
+    loopSequenceBeat_->setValue(beat);
+    inspectorTabs_->setCurrentIndex(loopsTabIndex_);
+}
+
+void TransitionEditorWindow::showLoopDialog(Role defaultRole, double defaultBeat)
+{
+    if (preview_->active || previewPaused_) endPreview(false);
+    QDialog dialog(this);
+    dialog.setObjectName("transitionEditorAddLoopDialog");
+    dialog.setWindowTitle(tr("Add loop"));
+    dialog.setMinimumWidth(500);
+    auto* layout = new QVBoxLayout(&dialog);
+    auto* help = new QLabel(tr("Choose the part of the song to repeat. Add loop creates the loop and its timeline actions in one step."), &dialog);
+    help->setWordWrap(true); layout->addWidget(help);
+    auto* form = new QFormLayout;
+    auto* role = new QComboBox(&dialog); role->setObjectName("addLoopRole");
+    role->addItem(tr("Outgoing"), static_cast<int>(Role::FromDeck));
+    role->addItem(tr("Incoming"), static_cast<int>(Role::ToDeck));
+    role->setCurrentIndex(role->findData(static_cast<int>(defaultRole)));
+    const auto spin = [&](const char* name, double minimum, double maximum, double value) {
+        auto* s = new LoopBeatSpinBox(&dialog); s->setObjectName(name);
+        s->setDecimals(15); s->setRange(minimum, maximum); s->setSingleStep(1); s->setValue(value);
+        return s;
+    };
+    auto* when = spin("addLoopWhen", 0, 16384, defaultBeat);
+    auto* afterLast = new QPushButton(tr("After last loop"), &dialog);
+    afterLast->setObjectName("addLoopAfterLast");
+    auto* source = new QLineEdit(&dialog); source->setObjectName("addLoopSource");
+    auto* follow = new QCheckBox(tr("Use the song position at this time"), &dialog);
+    follow->setObjectName("addLoopFollowPosition"); follow->setChecked(true);
+    auto* startMode = new QComboBox(&dialog); startMode->setObjectName("addLoopStartMode");
+    startMode->addItem(tr("Jump to Loop IN at the start beat"), true);
+    startMode->addItem(tr("Wait for the song to reach Loop IN (arm)"), false);
+    auto* length = spin("addLoopLength", 1.0 / 64, 256, 4);
+    auto* duration = spin("addLoopDuration", 1.0 / 64, 16384, 8);
+    auto* name = new QLineEdit(tr("Loop"), &dialog); name->setObjectName("addLoopName");
+    auto* schedule = new QCheckBox(tr("Add start and exit actions to the timeline"), &dialog);
+    schedule->setObjectName("addLoopSchedule"); schedule->setChecked(true);
+    auto* replace = new QCheckBox(tr("Replace the active loop at this time"), &dialog);
+    replace->setObjectName("addLoopReplaceActive");
+    form->addRow(tr("Song"), role);
+    auto* whenRow = new QHBoxLayout; whenRow->addWidget(when); whenRow->addWidget(afterLast);
+    form->addRow(tr("Start at transition beat"), whenRow);
+    form->addRow(QString(), follow);
+    form->addRow(tr("Loop IN · song beat"), source);
+    form->addRow(tr("Start behavior"), startMode);
+    auto* lengthRow = new QHBoxLayout; lengthRow->addWidget(length);
+    for (double beats : {.25, .5, 1., 2., 4., 8.}) {
+        auto* preset = new QPushButton(beats == .25 ? tr("¼") : beats == .5 ? tr("½") : QString::number(beats), &dialog);
+        preset->setObjectName(QString("addLoopPreset%1").arg(beats));
+        preset->setToolTip(tr("Repeat a %1-beat section").arg(beats));
+        connect(preset, &QPushButton::clicked, &dialog, [=] { length->setValue(beats); });
+        lengthRow->addWidget(preset);
+    }
+    form->addRow(tr("Loop length · song beats"), lengthRow);
+    auto* untilNext = new QPushButton(tr("Until next action"), &dialog);
+    untilNext->setObjectName("addLoopUntilNext");
+    auto* durationRow = new QHBoxLayout; durationRow->addWidget(duration); durationRow->addWidget(untilNext);
+    form->addRow(tr("Repeat for · transition beats"), durationRow);
+    form->addRow(tr("Label"), name);
+    layout->addLayout(form); layout->addWidget(schedule); layout->addWidget(replace);
+    auto* summary = new QLabel(&dialog); summary->setObjectName("addLoopSummary");
+    summary->setWordWrap(true); layout->addWidget(summary);
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
+    auto* add = buttons->button(QDialogButtonBox::Ok); add->setObjectName("addLoopConfirm"); add->setText(tr("Add loop"));
+    layout->addWidget(buttons);
+    GvtFile candidate;
+    QString newId;
+    const auto update = [&] {
+        const auto selectedRole = static_cast<Role>(role->currentData().toInt());
+        const auto& original = document_->file();
+        const auto trace = buildTransitionTransportTrace(original, outgoing_, incoming_,
+            std::max(document_->effectiveEndBeat(), when->value() + 1));
+        const auto position = trace.positionAt(selectedRole, when->value());
+        replace->setVisible(schedule->isChecked() && position && position->loopActive);
+        source->setReadOnly(follow->isChecked());
+        if (follow->isChecked()) {
+            const QSignalBlocker blocker(source);
+            source->setText(position ? QString::number(position->sourceBeat, 'g', QLocale::FloatingPointShortest) : QString());
+        }
+        duration->setEnabled(schedule->isChecked());
+        startMode->setEnabled(schedule->isChecked());
+        const bool jump = startMode->currentData().toBool();
+        bool validSource = false;
+        const double start = source->text().toDouble(&validSource), finish = start + length->value();
+        QString error;
+        if (!validSource || !std::isfinite(start) || !std::isfinite(finish))
+            error = tr("Enter a finite song beat for Loop IN.");
+        const auto track = selectedRole == Role::FromDeck ? outgoing_ : incoming_;
+        if (error.isEmpty() && track &&
+            (transitionSecAtBeat(original, *track, start) < 0 ||
+             transitionSecAtBeat(original, *track, finish) > track->durationSec))
+            error = tr("The loop must fit inside the song.");
+        if (error.isEmpty() && schedule->isChecked() && !jump && position && position->audible && position->sourceBeat >= finish)
+            error = tr("The song has already passed this loop. Choose Jump to Loop IN to trigger it immediately.");
+        if (error.isEmpty() && schedule->isChecked() && position && position->loopActive && !replace->isChecked())
+            error = tr("A loop is already active on this song. Choose After last loop, or explicitly replace it. Use Loop sequence → ½ length to shorten the same section.");
+        const GvtEvent* interruption = nullptr;
+        for (const auto& e : original.events) {
+            if (e.role != selectedRole || !interruptsLoop(e)) continue;
+            if (e.beat > when->value() + 1e-7 && (!interruption || e.beat < interruption->beat)) interruption = &e;
+            if (schedule->isChecked() && std::abs(e.beat - when->value()) < 1e-7 &&
+                e.control != ControlId::LoopExit && error.isEmpty())
+                error = tr("There is already a %1 action at this start time. Choose a different time or edit that action in Events.").arg(eventControlText(e));
+        }
+        untilNext->setEnabled(schedule->isChecked() && interruption);
+        if (error.isEmpty() && schedule->isChecked() && interruption &&
+            interruption->beat < when->value() + duration->value() - 1e-7)
+            error = tr("%1 at beat %2 would interrupt this loop. Choose Until next action or move the existing action in Events.")
+                .arg(eventControlText(*interruption)).arg(interruption->beat, 0, 'g', 12);
+        candidate = original;
+        std::set<QString> used;
+        int padCount = 0;
+        for (const auto& cue : original.transitionCues) { used.insert(cue.id); if (cue.role == selectedRole) ++padCount; }
+        for (const auto& loop : original.transitionLoops) { used.insert(loop.id); if (loop.role == selectedRole) ++padCount; }
+        if (padCount >= 8) error = tr("This song already uses all eight transition cue/loop slots. Remove an unused definition first.");
+        const QString prefix = selectedRole == Role::FromDeck ? "outgoing-loop" : "incoming-loop";
+        newId = prefix;
+        for (int suffix = 2; used.contains(newId); ++suffix) newId = prefix + '-' + QString::number(suffix);
+        TransitionSavedLoop loop;
+        loop.id = newId; loop.role = selectedRole; loop.startTrackBeat = start; loop.endTrackBeat = finish;
+        loop.label = name->text().trimmed().isEmpty() ? tr("Loop") : name->text().trimmed();
+        loop.purpose = "saved-loop"; loop.color = "#e8a13a";
+        candidate.transitionLoops.push_back(loop);
+        if (!candidate.requirements.contains("temporary-loops.v1")) candidate.requirements << "temporary-loops.v1";
+        const double exit = when->value() + duration->value();
+        if (schedule->isChecked()) {
+            // Existing saved-loop presses arm during ordinary playback. Stop
+            // and relaunch within this SAME event beat to seek to the exact IN;
+            // PLAY latches the held pad before release, also for incoming decks.
+            if (jump) candidate.events.push_back({when->value(), selectedRole, ControlId::Stop, 1, Curve::Step});
+            GvtEvent press {when->value(), selectedRole, ControlId::TransitionCue1, 1, Curve::Step};
+            press.loopId = newId; candidate.events.push_back(press);
+            // A stopped deck starts as a held pad preview. Latch it before
+            // release; ordinary playback must not receive a new incoming PLAY.
+            if (jump || !position || !position->audible || position->previewing)
+                candidate.events.push_back({when->value(), selectedRole, ControlId::Play, 1, Curve::Step});
+            auto release = press; release.value = 0; candidate.events.push_back(release);
+            // Exit before any existing action at the boundary, so an adjacent
+            // new loop isn't immediately cancelled by this loop's exit.
+            const auto boundary = std::find_if(candidate.events.begin(), candidate.events.end(),
+                [exit](const auto& e) { return e.beat >= exit; });
+            candidate.events.insert(boundary, {exit, selectedRole, ControlId::LoopExit, 1, Curve::Step});
+            std::stable_sort(candidate.events.begin(), candidate.events.end(), [](const auto& a, const auto& b) { return a.beat < b.beat; });
+            candidate.endBeat = std::max(document_->effectiveEndBeat(), exit);
+            if (!candidate.requirements.contains("timeline-end.v1")) candidate.requirements << "timeline-end.v1";
+        }
+        if (error.isEmpty()) {
+            GvtFile parsed;
+            transitionParse(transitionSerialize(candidate), parsed, &error);
+        }
+        add->setEnabled(error.isEmpty());
+        if (!error.isEmpty()) { summary->setText(error); return; }
+        QString text = tr("%1: song beats %2 → %3 (%4 beats).")
+            .arg(role->currentText()).arg(start, 0, 'g', 12).arg(finish, 0, 'g', 12).arg(length->value(), 0, 'g', 8);
+        if (schedule->isChecked()) {
+            text += tr("\nStart at transition beat %1; exit at %2 and continue playing.").arg(when->value(), 0, 'g', 12).arg(exit, 0, 'g', 12);
+            if (jump) text += tr(" Jump directly to song beat %1 at that exact start time; no wait for the playhead. The fader stays unchanged.").arg(start, 0, 'g', 17);
+            else if (position && position->audible && !position->previewing)
+                text += tr(" Arm only: playback is not moved to Loop IN. Repetition begins when the song reaches it.");
+            else text += tr(" The stopped song starts from Loop IN; its fader stays unchanged.");
+            if (exit > document_->effectiveEndBeat()) text += tr("\nTransition end extends to beat %1.").arg(exit, 0, 'g', 12);
+            if (position && position->loopActive) text += tr("\nThe active loop is replaced at the start; only this section repeats.");
+        } else text += tr("\nDefinition only. It will not repeat until a timeline action uses it.");
+        summary->setText(text);
+    };
+    connect(role, &QComboBox::currentIndexChanged, &dialog, update);
+    for (auto* s : {when, length, duration}) connect(s, &QDoubleSpinBox::valueChanged, &dialog, update);
+    connect(source, &QLineEdit::textEdited, &dialog, update);
+    connect(name, &QLineEdit::textChanged, &dialog, update);
+    connect(follow, &QCheckBox::toggled, &dialog, update);
+    connect(schedule, &QCheckBox::toggled, &dialog, update);
+    connect(startMode, &QComboBox::currentIndexChanged, &dialog, update);
+    connect(replace, &QCheckBox::toggled, &dialog, update);
+    connect(afterLast, &QPushButton::clicked, &dialog, [&] {
+        const Role selectedRole = static_cast<Role>(role->currentData().toInt());
+        const auto& file = document_->file();
+        const auto trace = buildTransitionTransportTrace(file, outgoing_, incoming_, document_->effectiveEndBeat() + 1);
+        double last = 0;
+        for (const auto& stage : loopStages(file, trace, document_->effectiveEndBeat()))
+            if (stage.role == selectedRole) last = std::max(last, stage.end);
+        when->setValue(last);
+        replace->setChecked(false);
+    });
+    connect(untilNext, &QPushButton::clicked, &dialog, [&] {
+        double next = std::numeric_limits<double>::infinity();
+        const Role selectedRole = static_cast<Role>(role->currentData().toInt());
+        for (const auto& e : document_->file().events)
+            if (e.role == selectedRole && interruptsLoop(e) && e.beat > when->value() + 1e-7)
+                next = std::min(next, e.beat);
+        if (std::isfinite(next)) duration->setValue(next - when->value());
+    });
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    update();
+    if (dialog.exec() != QDialog::Accepted || !add->isEnabled()) return;
+    document_->apply(candidate, tr("Add loop and playback actions"));
+    for (int row = 0; row < performanceTable_->rowCount(); ++row)
+        if (performanceTable_->item(row, 2)->text() == newId) {
+            performanceTable_->setCurrentCell(row, 3);
+            performanceTable_->scrollToItem(performanceTable_->item(row, 0));
+            break;
+        }
+    inspectorTabs_->setCurrentIndex(loopsTabIndex_);
+    statusBar()->showMessage(tr("Loop added. Preview to hear it; Undo removes the loop and its new actions together."), 8000);
 }
 
 void TransitionEditorWindow::deletePerformanceDefinition()
@@ -4296,12 +4705,20 @@ void TransitionEditorWindow::auditionSample(int pitch, bool sustain)
     if (sustain) {
         if (!audition.tonePlay->sustain) return;
         audition.tonePlay->notes.clear();
+        const double holdStart = audition.tonePlay->sustain->beat;
+        if (audition.tonePlay->filter) {
+            auto &f = *audition.tonePlay->filter;
+            const double end = f.beat + f.duration;
+            f.fromHz = tonePlayFilterHz(f, holdStart);
+            f.beat = std::max(0.0, f.beat - holdStart);
+            f.duration = std::max(1.0 / 64, end - holdStart - f.beat);
+        }
         audition.tonePlay->sustain->beat = 0;
-        const auto &glide = audition.tonePlay->sustain->pitchGlide;
-        audition.tonePlay->sustain->duration = std::min(
-            std::max(8.0, glide ? glide->delay + glide->duration + 2 : 8.0), audition.tonePlay->sustain->duration);
         auditionEnd = audition.tonePlay->sustain->duration;
-    } else audition.tonePlay->sustain.reset();
+    } else {
+        audition.tonePlay->sustain.reset();
+        audition.tonePlay->filter.reset(); // Slice/piano audition has no transition clock.
+    }
     audition.tonePlay->replaceOutgoing = false;
     audition.endBeat = std::max(auditionEnd, tonePlayEndBeat(*audition.tonePlay)) + .25;
     const double returnBeat = timeline_->playheadBeat();
@@ -4404,7 +4821,9 @@ bool TransitionEditorWindow::beginPreviewAt(double beat, bool establishCue, cons
     if (!audition && writeAutomationCheck_->isChecked()) beginAutomationTake();
     statusBar()->showMessage(
         liveEngine_->liveProgramActive()
-            ? tr("PREP ONLY: editor preview → HEADPHONES; live queue continues on SPEAKERS.")
+            ? (liveEngine_->preparationSharesMaster()
+                ? tr("SHARED OUTPUT: editor preview and live queue are both audible. Pause the live queue to audition edits by themselves.")
+                : tr("Editor preview → %1. Live queue keeps its main output.").arg(liveEngine_->preparationOutputName().isEmpty() ? tr("MUTED — choose Settings > Preparation Output before previewing") : liveEngine_->preparationOutputName()))
             : tr("Editor preview owns MASTER; the live decks are frozen and unchanged."));
     return true;
 }

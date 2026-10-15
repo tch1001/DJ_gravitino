@@ -672,9 +672,115 @@ void vocals_only_sampler_uses_prepared_stems_and_preserves_existing_full_mix_rec
     CHECK(!transitionSerialize(f).contains("source_stem"));
     CHECK(!transitionSerialize(f).contains("tone-play-stem-source.v1"));
 }
+
+void smooth_glide_and_filter_schema_are_bounded_and_capability_gated() {
+    auto f = recipe(); f.endBeat = 9;
+    auto &p = *f.tonePlay; p.sustain = holdFor(p);
+    auto &h = *p.sustain; h.pitch = 60; h.duration = 8;
+    h.pitchGlide = TonePlayPitchGlide{53, 4}; h.pitchGlide->smooth = true;
+    h.pitchGlide->extraYaml["future.curve"] = 42;
+    p.filter = TonePlayFilter{}; p.filter->beat = 4; p.filter->duration = 2;
+    p.filter->extraYaml["future.filter"] = "kept";
+    const auto yaml = transitionSerialize(f); GvtFile loaded; QString error;
+    CHECK(transitionParse(yaml, loaded, &error));
+    CHECK(loaded.requirements.contains("tone-play-filter.v1"));
+    CHECK(loaded.requirements.contains("tone-play-glide-curve.v1"));
+    CHECK(transitionSerialize(loaded) == yaml);
+    CHECK(loaded.tonePlay && loaded.tonePlay->filter &&
+          loaded.tonePlay->filter->extraYaml == p.filter->extraYaml);
+    for (const QString cap : {QString("tone-play-filter.v1"), QString("tone-play-glide-curve.v1")}) {
+        auto missing = yaml; missing.replace(cap, "future.v9");
+        CHECK(!transitionParse(missing, loaded, &error)); CHECK(error.contains(cap));
+    }
+    CHECK(tonePlaySustainPitch(h, 0) == 60);
+    CHECK(tonePlaySustainPitch(h, 4) == 53);
+    CHECK(tonePlaySustainPitch(h, 7) == 53);
+    CHECK(std::abs(tonePlaySustainPitch(h, 2) - 56.5) < 1e-12);
+    CHECK(std::abs(tonePlaySustainPitch(h, .001) - 60) < .00001);
+    CHECK(std::abs(tonePlaySustainPitch(h, 3.999) - 53) < .00001);
+    CHECK(tonePlayFilterHz(*p.filter, 0) == 20);
+    CHECK(std::abs(tonePlayFilterHz(*p.filter, 5) - std::sqrt(20.0 * 6000)) < 1e-9);
+    CHECK(tonePlayFilterHz(*p.filter, 8) == 6000);
+    for (int i = 0; i < 8; ++i) {
+        auto bad = p;
+        switch (i) {
+        case 0: bad.filter->beat = -1; break;
+        case 1: bad.filter->duration = 0; break;
+        case 2: bad.filter->fromHz = 19; break;
+        case 3: bad.filter->toHz = 20001; break;
+        case 4: bad.filter->duration = INFINITY; break;
+        case 5: bad.filter->fromHz = NAN; break;
+        case 6: bad.filter->beat = 16385; break;
+        case 7: bad.filter->duration = 257; break;
+        }
+        CHECK(!validateTonePlay(bad, &error));
+    }
+    const auto doc = serializeTonePlay(p);
+    for (const auto value : {QJsonValue("not-a-filter"), QJsonValue(false), QJsonValue(QJsonObject{})}) {
+        auto bad = doc; bad["filter"] = value; std::optional<TonePlayPattern> result;
+        CHECK(!parseTonePlay(bad, result, &error));
+    }
+    for (const auto value : {QJsonValue("band_pass"), QJsonValue(1)}) {
+        auto bad = doc; auto filter = bad["filter"].toObject(); filter["mode"] = value; bad["filter"] = filter;
+        std::optional<TonePlayPattern> result; CHECK(!parseTonePlay(bad, result, &error));
+    }
+    for (const auto value : {QJsonValue("stairs"), QJsonValue(true)}) {
+        auto bad = doc; auto hold = bad["sustain"].toObject(); auto glide = hold["pitch_glide"].toObject();
+        glide["curve"] = value; hold["pitch_glide"] = glide; bad["sustain"] = hold;
+        std::optional<TonePlayPattern> result; CHECK(!parseTonePlay(bad, result, &error));
+    }
+    p.filter->enabled = false;
+    CHECK(transitionSerialize(f).contains("tone-play-filter.v1"));
+    p.filter.reset(); h.pitchGlide->smooth = false;
+    CHECK(!transitionSerialize(f).contains("tone-play-filter.v1"));
+    CHECK(!transitionSerialize(f).contains("tone-play-glide-curve.v1"));
+}
+void tone_filter_sweeps_notes_and_hold_with_exact_bypass_and_sample_clock() {
+    auto t = source();
+    for (size_t i = 0; i < t->pcm.size() / 2; ++i) {
+        t->pcm[i*2] = .2f * std::sin(i * 110 * 6.283185307179586 / kSampleRate);
+        t->pcm[i*2+1] = .2f * std::sin(i * 6000 * 6.283185307179586 / kSampleRate);
+    }
+    TonePlayPattern p; p.sourceStartBeat = 0; p.sourceEndBeat = 4; p.notes = {{0, 4, 60, 1}};
+    const auto audio = [&](const TonePlayPattern &pattern, int block = 257, double tempo = 1) {
+        TonePlayProcessor sampler; QString error;
+        CHECK(sampler.prepare(*t, pattern, 0, 2, 0, &error)); sampler.enable(true);
+        return render(sampler, 96000, block, tempo);
+    };
+    const auto rms = [](const std::vector<float> &a, int ch, int begin = 48000, int end = 72000) {
+        double sum = 0; for (int i = begin; i < end; ++i) sum += a[i*2+ch] * a[i*2+ch];
+        return std::sqrt(sum / (end - begin));
+    };
+    const auto dry = audio(p);
+    p.filter = TonePlayFilter{}; p.filter->beat = .5; p.filter->duration = 1; p.filter->toHz = 1800;
+    const auto hp = audio(p); CHECK(hp == audio(p, 1));
+    CHECK(std::equal(dry.begin(), dry.begin() + 12000 * 2, hp.begin()));
+    CHECK(rms(hp, 0) < rms(dry, 0) * .02);
+    CHECK(rms(hp, 1) > rms(dry, 1) * .9);
+    CHECK(std::all_of(hp.begin(), hp.end(), [](float v) { return std::isfinite(v) && std::abs(v) < 1; }));
+    p.filter->enabled = false; CHECK(audio(p) == dry); p.filter->enabled = true;
+    p.filter->highPass = false; p.filter->fromHz = 20000; p.filter->toHz = 500;
+    const auto lp = audio(p);
+    CHECK(rms(lp, 1) < rms(dry, 1) * .02); CHECK(rms(lp, 0) > rms(dry, 0) * .9);
+    p.filter->highPass = true; p.filter->fromHz = 20; p.filter->toHz = 1800;
+    // At double tempo, the sweep reaches its target twice as early in seconds.
+    const auto fast = audio(p, 257, 2);
+    CHECK(rms(fast, 0, 22000, 23500) < rms(hp, 0, 22000, 23500) * .1);
+    p.notes.clear(); p.sustain = holdFor(p); p.sustain->beat = 0; p.sustain->duration = 4;
+    p.sustain->loopStartBeat = 0; p.sustain->loopEndBeat = 1;
+    const auto heldFiltered = audio(p); p.filter.reset(); const auto heldDry = audio(p);
+    CHECK(rms(heldFiltered, 0) < rms(heldDry, 0) * .03);
+    CHECK(rms(heldFiltered, 1) > rms(heldDry, 1) * .85);
+    // A descending smooth glide keeps phase and produces identical output for any callback size.
+    p.sustain->pitchGlide = TonePlayPitchGlide{53, 2}; p.sustain->pitchGlide->smooth = true;
+    CHECK(audio(p, 1) == audio(p));
+}
+
 } // namespace
 int main(int argc, char **argv) {
     QCoreApplication app(argc, argv);
+    smooth_glide_and_filter_schema_are_bounded_and_capability_gated();
+    tone_filter_sweeps_notes_and_hold_with_exact_bypass_and_sample_clock();
     yaml_preserves_notes_precision_and_unknown_fields_and_requires_capability();
     notes_are_sample_clocked_block_invariant_and_pitched_without_changing_source();
     layering_is_default_and_replacement_only_ducks_the_authored_phrase();

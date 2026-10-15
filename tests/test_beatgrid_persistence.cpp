@@ -1,6 +1,8 @@
 #include "library/TrackLibrary.h"
+#include "transitions/SetRenderer.h"
 
 #include <QCoreApplication>
+#include <QCryptographicHash>
 #include <QDataStream>
 #include <QDir>
 #include <QEventLoop>
@@ -51,6 +53,10 @@ bool writeWavNamedMp3(const QString& path)
 
 bool scanAndWait(gvt::TrackLibrary& library, const QString& directory)
 {
+    // This fixture verifies persistence by forcing a disk reload. An ordinary
+    // same-folder reopen now intentionally retains the existing in-memory rows.
+    QTemporaryDir empty;
+    if (library.rootDirectory() == directory) library.scanFolder(empty.path());
     bool ready = false;
     QEventLoop loop;
     QTimer timeout;
@@ -64,6 +70,7 @@ bool scanAndWait(gvt::TrackLibrary& library, const QString& directory)
                          }
                      });
     timeout.start(10000);
+    library.setAutoLoadingPaused(false);
     library.scanFolder(directory);
     loop.exec();
     return ready;
@@ -107,7 +114,72 @@ int main(int argc, char** argv)
     CHECK(error.isEmpty());
     CHECK(bpmCellChanged);
 
-    // A rescan destroys the in-memory row and reloads from the JSON cache.
+    // Export must see an editor correction immediately, before another scan
+    // registers the track in the catalog. Catalog grids may still be older.
+    const auto checkExportGrid = [&](const gvt::TrackData& expected) {
+        QString exportError;
+        const auto assets = gvt::readSetCatalog({}, &exportError);
+        CHECK(exportError.isEmpty());
+        CHECK(assets.size() == 1);
+        if (assets.size() != 1) return;
+        CHECK(std::fabs(assets[0]->bpm - expected.bpm) < 1e-9);
+        CHECK(std::fabs(assets[0]->firstBeatSec - expected.firstBeatSec) < 1e-9);
+        gvt::GvtFile recipe;
+        recipe.sourceFormat = gvt::TransitionSourceFormat::PortableYaml;
+        CHECK(std::fabs(gvt::transitionSecAtBeat(recipe, *assets[0], 0) -
+                        expected.firstBeatSec) < 1e-9);
+        CHECK(assets[0]->assetSha256 == expected.assetSha256);
+        CHECK(assets[0]->songId == expected.songId);
+        CHECK(assets[0]->pcm.empty()); // metadata lookup must not decode audio
+    };
+    checkExportGrid(*track);
+
+    // A grid from another asset/path, or malformed saved grid, must not
+    // replace the catalog profile. All mutations here are temporary fixtures.
+    {
+        const auto key = QCryptographicHash::hash(track->filePath.toUtf8(),
+                                                 QCryptographicHash::Sha1).toHex();
+        QFile cacheFile(cacheDir + '/' + key + ".json");
+        QFile catalogFile(temporary.filePath("catalog.json"));
+        CHECK(cacheFile.open(QIODevice::ReadOnly));
+        const auto originalCache = cacheFile.readAll();
+        cacheFile.close();
+        CHECK(catalogFile.open(QIODevice::ReadOnly));
+        const auto originalCatalog = catalogFile.readAll();
+        catalogFile.close();
+        const auto catalogAsset = QJsonDocument::fromJson(originalCatalog).object()
+            .value("assets").toObject().value(track->filePath).toObject();
+        const auto savedCache = QJsonDocument::fromJson(originalCache).object();
+        const auto writeCacheBytes = [&](const QByteArray& bytes) {
+            CHECK(cacheFile.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            CHECK(cacheFile.write(bytes) == bytes.size());
+            cacheFile.close();
+        };
+        for (int invalid = 0; invalid < 5; ++invalid) {
+            auto other = savedCache;
+            if (invalid == 0) other["assetSha256"] = QString(64, '0');
+            if (invalid == 1) other.remove("assetSha256");
+            if (invalid == 2) other["path"] = temporary.filePath("other.mp3");
+            if (invalid == 3) other["bpm"] = 0;
+            if (invalid == 4) other["firstBeatSec"] = "invalid";
+            const auto bytes = QJsonDocument(other).toJson();
+            writeCacheBytes(bytes);
+            const auto assets = gvt::readSetCatalog({}, &error);
+            CHECK(assets.size() == 1);
+            if (assets.size() == 1) {
+                CHECK(assets[0]->bpm == catalogAsset.value("bpm").toDouble());
+                CHECK(assets[0]->firstBeatSec == catalogAsset.value("firstBeatSec").toDouble());
+            }
+            CHECK(cacheFile.open(QIODevice::ReadOnly));
+            CHECK(cacheFile.readAll() == bytes);
+            cacheFile.close();
+        }
+        writeCacheBytes(originalCache);
+        CHECK(catalogFile.open(QIODevice::ReadOnly));
+        CHECK(catalogFile.readAll() == originalCatalog);
+    }
+
+    // A fresh scan reloads from the JSON cache, rather than reusing the row.
     CHECK(scanAndWait(library, musicDir));
     gvt::TrackDataPtr reloaded = library.trackAt(0);
     CHECK(reloaded != nullptr);
@@ -128,6 +200,7 @@ int main(int argc, char** argv)
     staleDeckCopy.firstBeatSec = 0.456;
     staleDeckCopy.hotCues[0] = 1.5;
     CHECK(library.persistBeatGrid(staleDeckCopy, &error));
+    checkExportGrid(*reloaded);
     CHECK(scanAndWait(library, musicDir));
     reloaded = library.trackAt(0);
     CHECK(reloaded != nullptr);

@@ -6,6 +6,593 @@
 
 ## Current state (update the date/line when you change things)
 
+### 2026-10-15 — Alternate-file suggestions and local default audio
+
+Read-only inspection confirmed `legit price tag -> umbrella` has two correctly
+bound local assets for each endpoint. The transition library's playing-FROM
+priority still called legacy `isReliableTrackMatch(matchTrack(...))`, ignoring
+those confirmed bindings. It now uses `TransitionStore::matchesEndpoint`, like
+loading/preflight. Proxy identity includes path/song ID and a binding revision,
+so new alignment bindings refresh suggestions without stopping/reloading a deck.
+Ordinary progress updates do not trigger binding-related re-sorts.
+
+Right-click transition → **Default audio…** opens independent outgoing/incoming
+choices, plus Ask to clear each preference. Paths distinguish same-title encodes.
+Preferences are stored only in catalog `preferredAssets`, keyed by transition
+UUID and role; both save atomically after compatibility/stale-catalog checks.
+Relocation follows moved paths; missing defaults are explained and do not block
+loading another compatible file. Cancel has no persistence effect. A compatible
+playing outgoing deck always wins over the default. Editor resolution queues and
+waits for an unloaded preferred asset rather than previewing a different encode.
+Set planning honors defaults unless an explicit set asset overrides them; a
+shared song with conflicting endpoint defaults still requires selection.
+
+Full build, all 52 CTests (including native accessibility), isolated selftest,
+and `git diff --check` pass. Regression coverage includes both sort directions,
+new binding while already playing, independent defaults/save/reload/cancel,
+missing files, relocation, incompatible selection rejection, stale catalog,
+recipe byte preservation, editor delayed preparation and explicit/conflicting
+set choices. Dialog screenshot checked at `/tmp/gravitino-default-audio-test.png`.
+Selftest output: `/tmp/gravitino-audio-preferences-selftest.nTjacO`.
+
+No real transition/song/grid/cue/catalog preferences were changed by this task.
+No commit/push. Existing dirty work retained. Did not restart: the running app
+(PID 56887 at the last check) has an editor and preview open. Save/close editor
+work before a later requested restart; this build is not active in that process.
+
+### 2026-10-15 — Alignment checks transition coverage, not matching song lengths
+
+User correctly objected that Umbrella's longer ending should not disable Save.
+Removed the whole-song remaining-length test from `calculateAudioAlignment`.
+New derived `AudioAlignmentCoverage` follows the existing editor transport trace
+for all matching portable endpoint roles and includes tone-play sample regions.
+Save checks those required original-audio ranges at the proposed replacement
+offset, with one-frame boundary tolerance. Repeated loops consume loop source,
+not their expanded playback duration; paused cursors/unused pads are excluded.
+Existing original EOF silence is not invented as required audio. Incompatible
+BPM, changed identity/grid/catalog and conflicting binding protections remain.
+One landmark cannot prove acoustic correspondence: the checkbox now explicitly
+confirms aligned music throughout the used transition sections. Auto matching
+and all transition schemas are unchanged. Extremely large/unsupported trace
+work is refused explicitly rather than hanging the GUI.
+
+The dialog caches requirements while dragging, invalidates on grid/store
+changes, previews the proposed grid even when coverage fails and names the
+transition/role plus needed/available seconds. The save path recomputes coverage
+before any writes. Both longer and shorter endings are allowed when covered.
+
+Full build, all 52 CTests, isolated selftest and diff check pass. Added regressions
+for the Umbrella-length case, shorter tails, missing source/negative mapping,
+delayed cue/play, initial and semantic saved loops/exit, jumps, tempo and tone
+slices, GUI Save enablement, and byte-preserved files after rejection. Visually
+checked `/tmp/gravitino-alignment-coverage.png`; selftest output is isolated under
+`/tmp/gravitino-alignment-coverage-selftest.JsTApp`. No actual song, grid, cue,
+transition or catalog was modified. No commit/push. Existing dirty work retained.
+The running GUI (PID 54555) still has the prior build. Restart is pending user
+confirmation to close the alignment dialog without losing their chosen points.
+Do not claim the new Save rule is active in that already-running process.
+
+### 2026-10-15 — Preparation output works before Live Queue starts
+
+Diagnosed silence with AirPods as MASTER and External Headphones as preparation:
+the full-mix monitor and editor audition ring were gated on a live-program lease.
+Removed that dependency. With no channel headphone CUE selected, preparation
+always receives the post-fader mix; private editor/alignment audition feeds that
+route as well. Explicit CUE overrides, shared-output no-doubling, muted FLX4
+phones, live-program isolation and the recording tap remain intact. Ordinary
+non-queue MASTER playback/audition is intentionally unchanged, not muted by
+selecting a preparation device. Settings tooltips explain the distinction.
+
+Added an internal headless split-output seam exercising the real primary mixer
+and secondary ring consumer. Regression tests reproduced the silence before
+the fix and cover two-deck/fader mixing, once-only transport advancement, PFL
+overrides, preview routing before/during/after live ownership, muted phones and
+both alignment Listen buttons. Full build, all 52 CTests (including native
+accessibility), isolated selftest and diff check pass. Selftest artifacts are
+under `/tmp/gravitino-prep-routing-selftest.QzRrjJ`. Save alignment still
+requires ready files, compatible grids/remaining lengths and the explicit
+same-arrangement checkbox. Native accessibility inspection confirmed it is
+checked, both Umbrella files are ready with matching BPM, but the remaining-
+length guard rejects them: original duration 254.188854 s at landmark
+1.205349 s; replacement duration 275.992396 s at landmark 0.338371 s. This
+22.670520 s tail difference exceeds the 5.083777 s tolerance. It does not alone
+prove a structural difference near a transition; no override or binding was
+applied. User was told the exact reason and subsequently authorized restart.
+Confirmed only the main window remained, saved queue/diagnostics in
+`/tmp/gravitino-prep-routing-restart.2hnj9d/`, gracefully quit PID 47085 and
+launched the rebuilt binary with `open -a /Users/fish/gravitino/build/gravitino`.
+New PID 54555 initially blocked before creating its window/IPC: the startup
+sample showed `TrackLibrary::refreshFolders` waiting in `opendir`, and tccd
+logged `AUTHREQ_PROMPTING` for `kTCCServiceMediaLibrary` after the rebuilt code
+hash invalidated the old permission. The user approved the music-access prompt;
+startup/IPC now work and the updated GUI is running. Restored the 50-transition
+“corridor party” queue from that backup: ready, no errors or warnings, playback
+left stopped. AirPods have reappeared in macOS; External Headphones and FLX4 are
+still absent. Output preferences are retained and no fallback was selected.
+Restart and queue restoration are complete; testing the physical preparation
+output requires reconnecting the selected headphones. The user has reopened
+the alignment dialog; do not interrupt their editing.
+No song, grid, cue, transition or audio-output preference was changed by this
+patch. Preserve all pre-existing uncommitted work.
+
+### 2026-10-15 — Replacement audio alignment and main-deck keyboard controls
+
+Added **Align replacement audio…** to song menus and portable transition
+endpoint submenus. The dialog has stacked band/PCM waveforms, overview seeking,
+fine zoom/drag/scroll, exact seconds/canonical beats, a transition-start shortcut,
+and independent A/B audition. User-confirmed same-arrangement alignment transfers
+the trusted effective BPM and grid phase to the replacement and records local
+endpoint bindings. Originals, recipes and permanent cue/loop seconds are not
+rewritten. Conflicting arrangements/bindings and changed audio/grid/catalog data
+fail closed. Prior replacement cache/catalog bytes are backed up; a catalog-save
+failure restores the cache. Aligned assets outside the music root remain
+discoverable after restart. Legacy .gvt keeps its original assets; use portable
+.transition files for replacements. No user's actual files were transplanted.
+
+Added non-repeating main-window keys: S/K toggle left/right play/pause; A/D and
+J/L jump the corresponding deck -8/+8 beats. They follow the visible workspace's
+ControlBus, including normal live takeover, and ignore typing/edit fields,
+modifiers, popups, other windows and exclusive preview. Tooltips/README describe
+the keys. No hardware mapping or scratch behavior changed.
+
+Full build, all 52 CTests (including native accessibility), isolated selftest and
+diff check pass. New replacement test verifies rendered-sample equivalence even
+across loop wraps, negative/fractional mapping, grid phase, local-only persistence,
+export profiles, outside-root discovery, Cancel, A/B lease cleanup, stale-state
+refusal and rollback. Keyboard regressions cover both workspaces and typing/
+preview/repeat suppression. Inspected the fixture dialog image at
+`/tmp/gravitino-audio-alignment.png`; selftest outputs are isolated under
+`/tmp/gravitino-alignment-selftest.W8DArv`.
+
+User requested restart. Initial graceful quit correctly refused while the
+editor was open; after the user confirmed saving/closing it, saved a fresh queue
+copy in `/tmp/gravitino-alignment-restart.my8ien/queue.json`, quit via IPC and
+reopened the new build with `open -a /Users/fish/gravitino/build/gravitino`.
+IPC confirmed PID 47085. Restored the 50-transition “corridor party” queue without
+starting playback; queue validation reported ready with no errors/warnings.
+Earlier diagnostics remain under `/tmp/gravitino-alignment-restart.NxiTUC/`.
+No commit/push requested; the extensive pre-existing dirty work was preserved.
+
+### 2026-10-11 — Export reads the saved effective beat grid
+
+Diagnosed Stereo Love → On the Floor sounding different in the commute export.
+Captured `/tmp/gravitino-stereo-love-export-20261011-before.json` before any
+playback changes. The embedded exported recipe is byte-identical to the current
+recipe, but the manifest used On the Floor beat zero at 26.492868887060343 s;
+the editor's saved cache and current playback use 4.33902273321419 s, exactly
+48 beats earlier at 130 BPM. The correct cache predates the export. This was
+already present in the original render, before MP3 → M4A conversion. All other
+73 exported song grids match the current saved grids.
+
+`persistBeatGrid` saves editor corrections into the cache; the catalog can
+retain its older grid until the track next loads. `readSetCatalog` now prefers
+the valid effective cache BPM/anchor when its path and nonempty asset SHA-256
+match the catalog. Catalog arrangement IDs/offsets remain authoritative;
+unverified or malformed cache grids retain the catalog profile. Lookup is
+read-only and metadata-only; decoding still checks the actual audio identity.
+No user recipe, permanent grid/cue/loop, catalog or source audio was changed.
+
+The persistence regression reproduced six failures before the fix and now
+passes without rescanning, including saves from a stale deck instance. It also
+checks mismatched/missing hashes, wrong paths, invalid grids, read-only cache
+and catalog behavior, and no PCM decoding. Build, all 51 CTests, isolated
+selftest and the 73-transition read-only set plan pass; diff check is clean.
+Logs: `/tmp/gravitino-export-grid-*`. Existing GUI PID 82730 was left running;
+the rebuilt fix applies on its next launch. **User explicitly postponed export
+while rearranging the set. Do not regenerate the set until requested.**
+No export, app restart, commit or push performed for this fix.
+
+### 2026-10-10 — Explicit shared live/preparation output
+
+Diagnosed user's silent preparation after live pause/stop: live routing remains
+leased and automatic FLX4 preparation has no endpoint with AirPods-only output.
+Evidence captured before changes in
+`/tmp/gravitino-prep-routing-20261010-before.json` (GUI PID 65323).
+Added `__master__` / Same as main output in Settings and Live Queue, and enabled
+choosing the same named device for both. One primary callback sums audition
+with live playback only after explicit sharing; no competing second stream,
+double prep signal, callback allocation/lock, or fallback from disconnected
+separate preparation devices. The logical live recording bus excludes audition.
+Warnings appear in Settings, the queue and live status; muted prep PLAY gives
+an actionable message and editor status now shows its actual destination.
+The pinned API and IPC routing observation are documented in ARCHITECTURE/IPC.
+
+Build, all 51 CTests, selftest and diff check pass. Regressions cover actual
+paused LiveSet + prep PLAY, editor preview, non-doubled normal playback,
+recorded program isolation, clipping bounds, null-backend same-device selection
+and reconnection, menu/queue settings and diagnostics. Shared queue layout
+reviewed at `/tmp/gravitino-shared-output-queue.png`; verification logs use
+`/tmp/gravitino-shared-output-*`. Current PID 65323 is actively playing the live
+queue again; it was not restarted or interrupted. The rebuilt binary and
+start-paused loading behavior are ready for next launch. Do not use old deck
+snapshots for restoration. No musical user data edits or commit/push.
+
+### 2026-10-10 — Start auto loading paused; commute MP3 export and audit
+
+Every TrackLibrary now starts with auto loading paused, including when an older
+version persisted Resume. Pause/Resume is session-only; explicit LOAD and
+transition requests continue to work. Removed QSettings reads/writes for that
+preference and updated the tooltip/API documentation. Background-analysis test
+fixtures explicitly resume; the startup regression covers old saved Resume,
+paused scans/imports, manual LOAD, resume/cancel and another session starting
+paused while the first remains resumed. Build, all 51 CTests, selftest and
+diff checks pass (`/tmp/gravitino-commute-*` logs).
+
+Exported `/Users/fish/Music/commute.set.json` from an isolated 73-recipe snapshot
+to `/Users/fish/Music/Gravitino/Recordings/commute-20261010-201942/commute.mp3`:
+74 songs, 10666.751 seconds, 320 kbps stereo / 48 kHz. Companion transition
+timestamps preserve authored names; chapters use rendered frame positions.
+Full settings audit and CSV are alongside it. Major findings: The Nights
+fader 0.347, Can't Hold Us low EQ 0, Gasolina high EQ 0.777. Smaller offsets
+and 11 sub-0.1 BPM differences are reported; no source musical changes.
+Saved filename/title mismatch (`commute` / `f1`) only corrected on export.
+No repeated songs or planner restart boundaries. All 74 source file hashes
+unchanged at export verification. WAV render peak 0.925157; no silence below
+-60 dBFS lasting two seconds. Preserve the export manifest/source snapshot.
+Final MP3 fully decoded without errors, with 74 ordered chapter names/times
+verified against the manifest. The task's temporary WAV was removed.
+
+Current GUI PID 65323 is actively playing the live queue and already has
+auto loading paused. It was left running; new launch semantics are built for
+the next launch. Earlier stopped-deck snapshots are stale. Always capture
+fresh state/queue before any restart. No commit/push; prior changes preserved.
+
+### 2026-10-10 — Live queue search, jog scroll and CUSTOM loop jump-back
+
+Added independent Search live queue with transition-name / song-title matching
+and result counts. Hiding rows preserves the full set and real indices; hidden
+selections cannot be cut/copied/removed/dragged, search survives refresh/edit,
+and no-match Play leaves current playback running. Filter-aware drag insertion
+lines and fade markers skip hidden rows. JogWheelWidget now accepts both mouse
+angle deltas (10 ms/notch) and high-resolution pixel deltas (0.2 ms/pixel), with
+ControlBus scratch events and no platter touch or transport pause.
+
+NORMAL/TRANSITION CUSTOM loop pads now jump exactly to IN when clicked while
+playing at/past OUT, then keep looping after release. Before/inside and stopped
+preview semantics remain intact. The UI emits the existing Stop/loop/Play
+gesture, preserving old recipe arm semantics and portable recording/replay;
+no permanent user loop/cue edits or new control/schema fields.
+
+Build and focused queue/UI tests pass, including real mouse-pad capture →
+portable serialize/parse → replay, fractional loop bounds, first-past-OUT,
+wheel/trackpad transport behavior, filtered cut/paste/drag and no-match live
+play. All 51 CTests, selftest and diff checks pass. Compact queue layout reviewed
+at `/tmp/gravitino-queue-jog-layout.png`; logs use `/tmp/gravitino-queue-jog-*`.
+Rebuilt app is ready for the next launch. App PID 59666 was playing Feel This
+Moment, with Down on the other deck, so its session was left running and does
+not yet have these latest changes. Do not restore earlier Safe And Sound /
+Timber snapshots. Always capture fresh state/queue before restarting.
+Previous working changes preserved; no commit/push.
+
+### 2026-10-10 — Snap Off, persistent loading pause, incremental folder reopening
+
+Fixed the initial selector/timeline mismatch: both default to zero snap and
+the editor explicitly synchronizes the timeline when building it. Regression
+clicks the ruler before any selector change and verifies fractional position,
+then verifies 1/16 still snaps when selected.
+
+Library now exposes Pause/Resume auto loading beside Clear long audio from RAM.
+The setting persists across launches; queued scans/imports wait while explicit
+LOAD/transition requests still run. Background workers cancel cooperatively
+using per-job tokens, discard stale callbacks, and requeue without reporting
+false failures or incrementing completion counts. Manual jobs and ready audio
+remain intact, including LOAD arriving during cancellation. Reopening the same
+normalized root inserts only unseen paths without resetting rows, active jobs,
+selection, pending LOAD or cleared long recordings. Different-root scans keep
+their prior cancellation/reset semantics. Pinned APIs documented in ARCHITECTURE.
+
+Build, focused library/UI tests, all 51 CTests, selftest and diff checks pass.
+Persistence/cache-identity fixtures explicitly change roots for their disk
+reload checks, preserving coverage now that same-root reopen is incremental.
+The folder-worker test likewise explicitly forces a cancelled generation.
+Compact library screenshot verified at `/tmp/gravitino-auto-loading-library.png`;
+logs use `/tmp/gravitino-auto-loading-*`. Rebuilt `build/gravitino` is ready for
+the next launch through the existing app wrapper. Current app PID 30282 is
+actively being used (Safe And Sound / Timber), so it was left running; these
+changes are not yet active in that process. Do not restart without rechecking
+playback/editor/recording and saving fresh state/queue.
+User subsequently authorized restart: completed in PID 59666. Fresh 48-entry
+queue document restored exactly; Safe And Sound / Timber decks, saved track
+metadata, stopped transport positions, BPM, mixer and stem controls verified
+against the immediate pre-restart snapshot. Reopened the clean saved
+“timber -> safe and sound” editor with Snap Off; new Pause auto loading control
+verified in the running app. Snapshots: directory named by
+`/tmp/gravitino-restart-workdir.txt`. Earlier restart-pending notes are superseded.
+**All older session restoration instructions below are stale**: user continued
+working after approving Music access. Never restore the old 47/43/58-entry sets.
+No musical user-data edits or commit/push; previous working changes preserved.
+
+### 2026-10-10 — Long audio on demand and RAM release
+
+User defines long as strictly >10 minutes. TrackLibrary now checks cache/header
+metadata before background decoding, deferring long recordings until explicit
+LOAD/transition selection. Import alone also defers; exactly 10 minutes is still
+loaded normally. Metadata remains visible and searchable. The Library button
+“Clear long audio from RAM” releases uniquely owned long PCM/overview buffers,
+retains verified metadata and skips any shared deck/editor/worker references.
+Reports cleared count, bytes freed and in-use count. No audio/cue/grid/recipe
+or persisted cache/catalog edits during eviction. Pinned TrackLibrary additions
+are documented in ARCHITECTURE; musical controls/audio callback are unchanged.
+Final build, all 51 CTests, selftest and diff checks pass. Regressions cover
+threshold boundaries, import, real header detection, manual loading (including a
+request during probing), reference protection, clearing/reloading, metadata
+preservation, cache identity and layout. Compact library screenshot checked at
+`/tmp/gravitino-long-audio-library.png`; saved recipe hashes are unchanged.
+Fresh pre-restart state/47-entry queue are preserved under the directory in
+`/tmp/gravitino-long-audio-workdir.txt`. Old app quit safely with no playback,
+editor or recording; system swap fell from ~20 GB to ~1.8 GB. Final app PID 30282
+is waiting on renewed macOS MediaLibrary permission. The user was asked to click
+Allow because CUA blocks UserNotificationCenter for safety reasons. When IPC is
+ready, restore `queue-before.set.json` only if this fresh app's queue is still
+empty; verify its document against `queue-before.json`. Restore the latest
+Taylor Swift / Avicii stopped decks and controls from `state-before.json` via
+normal UI loading + ControlBus, not older Boombayah/Gentleman snapshots. Native
+button/startup-deferred verification and session restoration remain pending.
+
+Resource diagnosis found PID 22253 at ~36 GB footprint and ~20 GB system swap:
+350 decoded recordings totaled 34.6 GiB PCM; 11 >10-minute tracks were 13 GiB.
+The latest user queue had 43 entries, with Boombayah/Gentleman stopped. **Do not
+restore the older 58-entry snapshot below**: the user has continued editing.
+Latest diagnostic evidence is in `/tmp/gravitino-resource-workdir.txt`; take a
+fresh session snapshot before restart. Logs: `/tmp/gravitino-long-audio-*.log`.
+No commit/push; prior working changes preserved.
+
+### 2026-10-10 — Queue selection tools, suggestion order and BPM comparison
+
+Live Queue suggestions now rank Y→*, *→X, X→*, *→Y for the focused X→Y entry.
+Extended selection supports Shift ranges, Cmd/Ctrl individual rows, group drag,
+remove and Cut/Copy/Paste buttons, context actions and queue-scoped shortcuts.
+Paste preserves original order and inserts after the last selected row (or at
+the end with no selection). Protected live entries reject whole-group changes;
+failed cuts preserve the prior queue and clipboard. Red repeat warnings count
+separate plays using recording identities, without double-counting ordinary
+handoffs. Native BPM is visible beside the editable playback BPM, separated by
+an arrow; saved grids remain unchanged. No recipe/schema/audio changes.
+
+Focused GUI tests pass, covering all suggestion ranks, group mouse dragging,
+noncontiguous cut/paste, empty-queue paste, clipboard replacement, live edit
+rollback/protection, repeat/restart/title-collision warnings and both BPM labels.
+The final build, all 51 CTests, selftest and diff checks pass, including the
+alias-bridging repeat warning regression. Native launch is waiting on macOS
+MediaLibrary permission after rebuilding the binary. CUA cannot access
+UserNotificationCenter for safety reasons; user was asked to click Allow.
+Latest stopped session (58-entry queue, Boombayah/Gentleman decks) is backed up
+under the directory recorded in `/tmp/gravitino-queue-tools-workdir.txt`. Restore
+`queue-before.set.json` via IPC when startup completes, verify document equality,
+and restore `state-before.json` deck controls/positions through UI + ControlBus.
+The stale startup was terminated before any data was restored; the final
+verified build has been launched and is waiting on that permission. No musical
+data has been edited. Prior working edits are preserved; no commit/push.
+Logs: `/tmp/gravitino-queue-tools-*.log`.
+
+### 2026-10-10 — Type an exact playback BPM on either deck
+
+Replaced the effective-BPM text with a labeled editable number on each deck.
+First click selects the number; Enter/click-away applies; Escape cancels. Native
+BPM remains in the tooltip. Uses existing Tempo ControlBus dispatch and exact
+BPM/native-BPM division within engine bounds, independent of fader range; no
+grid/cue/loop edits. Timer/MIDI/replay mirroring preserves in-progress text and
+never commits an unedited rounded value. Song/grid changes discard stale edits.
+UI regressions cover precise values, both decks, Enter/blur/Escape, invalid input,
+controller/replay mirroring, stale drafts and untouched grid/cue/loop metadata.
+Build, all 51 CTests, selftest and diff checks passed. Updated app PID 19482 is
+running. Native entry of 127.3 BPM verified through the visible field and IPC;
+both deck fields visually checked. Restarted only after playback stopped and
+no editor/recording was open. Restored the exact latest 32-entry queue, then the
+previous two songs, tempo ratios, mixer controls and stopped playhead positions.
+Existing recipe hashes unchanged. Evidence/state/queue snapshots are under the
+directory in `/tmp/gravitino-typed-bpm-workdir.txt`; logs use the same /tmp prefix.
+No commit/push; prior working edits preserved.
+
+### 2026-10-10 — Display authored transition names
+
+User wants their saved names to distinguish attempts for the same song pair.
+Live Queue / Record Set play-order rows now show the exact saved name; endpoint
+titles remain in tooltips, including when a stem/fade warning is present. The
+library's Transition column is first. Queue/available/library labels elide in
+the middle to keep attempt suffixes visible. No recipe/playback changes.
+Build, all 51 CTests, selftest and diff checks passed. Compact queue screenshot
+and running native queue verified: exact saved names, including attempt 2/3.
+Restarted safely with no editor/recording/playback active; PID 18292 runs the
+update. Restored the freshly captured 26-entry queue with exact document equality
+(user has continued editing it afterward). All recipe hashes unchanged. No
+commit/push. Queue/state snapshots and hashes are in the directory recorded by
+`/tmp/gravitino-transition-names-workdir.txt`. Existing working edits preserved.
+
+### 2026-10-09 — Attempt 3: separate drum hit and immediate loop starts
+
+User corrected the musical intent: 4→2→1 uses Doja's original 192–196 section;
+½ beat must use a DIFFERENT drum hit at canonical 193.44626227343747. Preserved
+the latest open draft first (user had restored a second loop and changed timing).
+Same recipe now has second-loop end 193.94626227343747, and both outgoing loop
+starts use same-beat Stop → loop press → Play → release. This jumps to IN exactly,
+then latches, instead of merely arming and waiting for the playing song to arrive.
+First launch stays +37.25; second stays +53.99072265625. Halves +46/+46.5, incoming
+exit +45.25, outgoing exit +53.25, fader +57.25→58.5, Stop +59 and end +65.798999198
+are preserved, as are all cues, anchors, grids and initial setup. Supersedes the
+previous assumption that the ½-beat section was another halve of the first loop.
+Backup: `~/.gravitino/backups/attempt3-drum-trigger-20261009-atxf1w8i/`.
+
+Add loop now defaults to explicit Jump to Loop IN, with a separate Wait for song
+to reach IN (arm) mode. Only Jump emits same-beat Stop before press/Play/release;
+arm retains existing saved-loop behavior and refuses already-passed sections.
+Event wording/help no longer misleadingly promises a jump from a raw loop pad.
+No new serialized control or capability. Actual-engine tests exposed a boundary
+bug: seconds→frames→seconds can round a fractional IN one ULP below itself and
+exit the loop. `Deck::seekSec` now compares destination and boundaries in frame
+coordinates, retaining the existing half-open range and outside-seek behavior.
+No audio-thread allocation/lock or grid/cue changes.
+
+Build, all 51 CTests and selftest pass. New UI/real-player regressions cover jumps
+ahead/back to fractional IN, outgoing/incoming, key lock on/off, precise initial
+position, latch and repeat; explicit arm remains non-seeking. Candidate transport
+confirms exact source 193.44626227343747 at +53.99072265625 and .5-beat repetition.
+Shared-engine render is finite, peak .873, no clipping; dialog visually checked.
+Technical checks only, no subjective listening claim. New preview in Recordings:
+`doja-industry-baby-attempt-3-exact-drum-trigger-20261009.mp3`.
+Evidence/receipt: `/tmp/gravitino-attempt3-drum-trigger-20261009/`.
+Restarted the latest build (PID 14962) after saving queue/diagnostics and safely
+closing the clean editor with all playback stopped. Restored the exact 28-entry
+f1 queue and verified document equality. Startup/IPC and native UI are working;
+the earlier permission/startup blocker below is resolved. Reopened attempt 3,
+verified its saved events, and checked the Jump default and separate Wait/arm
+choice in the running Add loop dialog. Cancel left Save disabled; the repaired
+editor remains open. No commit/push.
+
+### 2026-10-09 — Multiple-loop authoring and Doja → Industry Baby attempt 3
+
+User authorized repairing this attempt and making multiple loops easier. Saved
+and backed up the newer open editor draft before editing. The separate 0.458-beat
+Doja loop is replaced by one source section (192–196) shortened 4→2→1→½ using
+Loop Halve. Industry Baby starts from its existing 0–4 intro with press/PLAY/
+release at +13.862893, exits on +37.862893; Doja drops vocals/melody there, halves
+at +45.862893/+47.862893/+49.862893, fades over +51.862893–53.862893 and stops.
+End +65.798999198, grids, anchors, initial state, cue positions and both remaining
+loop source ranges stay unchanged. Only this recipe changed during atomic save;
+originals and receipt: `~/.gravitino/backups/attempt3-loops-20261009-38wonvk_/`.
+
+Editor now has a Loop sequence section and toolbar shortcut: derived stages show
+song, start/end, repeat length, what happens next and source details (including
+armed/held/stopped state). At-time ½ length / 2× length / Exit actions are undoable
+and reuse the active loop. Add loop has ¼/½ presets, After last loop and Until next
+action. Same-song replacement is explicit; conflicting existing transport actions
+block creation with the actual action/time. Boundary exits precede existing next
+loop presses, preventing a stale exit from cancelling an adjacent loop. Different
+songs remain independent. Semantic loop actions are named Start loop / Release
+loop pad instead of Transition Cue 1. No runtime control/schema changes; the
+transport trace exposes existing active-loop bounds for UI derivation only.
+
+Build, all 51 CTests and selftest pass. Regressions cover overlapping/independent
+songs, old exits, adjacent loops, half-beat presets, repeated shortening and Undo.
+1100×760 sequence and dialog screenshots checked. Saved-candidate transport checks
+confirm all four lengths, latched incoming playback and correct tail deck state;
+shared-engine render finite, peak .865, no clipping. Technical validation only;
+subjective listening remains with the user. Preview in Recordings:
+`doja-industry-baby-attempt-3-loop-repair-20261009.mp3`.
+Evidence: `/tmp/gravitino-attempt3-loops-20261009/` and matching `/tmp/gravitino-attempt3-*`
+build/test logs. No commit/push. Existing unrelated working changes preserved.
+Recipe was read back by the clean editor, then safely closed; all decks were
+stopped and IPC quit succeeded. Updated binary PID 11563 is currently blocked
+in `TrackLibrary::refreshFolders` opening `~/Music/Music`, before UI/IPC startup.
+macOS TCC logs confirm a new MediaLibrary permission prompt for the rebuilt
+binary (new code hash). User has been asked to dismiss Allow/Don't Allow; do not
+change permissions behind the prompt. Restore exact 28-entry `f1` queue from
+`queue-before-restart.json` in the evidence directory once IPC starts, verify
+queue document equality, then reopen attempt 3 and its Loop sequence section.
+Native verification of the new controls is pending that OS prompt; automated
+UI/transport/audio validation is already complete.
+
+### 2026-10-09 — One-step loop creation in Transition Editor
+
+User found adding song loops difficult. Replaced the endpoint-only `+ Loop`
+prompt (which created an unused definition) with a single Add loop dialog,
+also reachable directly from the toolbar. Choose song, transition start,
+source IN, loop length (1/2/4/8 presets or custom), repeat duration and label.
+IN defaults to the transport's actual song position, including earlier cues
+and loops; manual override and definition-only creation remain available.
+Scheduled creation adds the definition, press/release, any necessary PLAY latch
+and exit in one Undo command, extending the authored end only when needed.
+The transport trace now exposes held-preview state so an incoming song already
+playing is never accidentally re-seeked, while stopped/held-pad playback is
+latched correctly. Source bounds, shared eight-pad limit, finite coordinates
+and serialization are validated; existing transport interruptions are explained.
+Cancel is inert and only the normal Save writes the working transition.
+
+Build, all 51 CTests and selftest passed, followed by the final UI regression
+after compact spin formatting. Tests cover cue-derived positions, held/stopped/
+already-playing decks, repeated transport then exit, no incoming reseek,
+definition-only, Cancel, Undo, invalid coordinates, full pads and unchanged
+saved fixture bytes. Dialog render visually checked in
+`/tmp/gravitino-loop-editor-20261009/add-loop-final.png`.
+Restarted only after the editor closed and all decks stopped; exact current
+28-entry queue restored and verified. New toolbar action verified in the running
+editor. No user recipe, grid, cue or saved-loop edit made for this feature task;
+no commit/push. Build/logs/diagnostics are in the same temporary directory.
+
+### 2026-10-09 — Smooth tone glide/filter and Can't Hold Us → The Hum
+
+User expanded the pitch-only task to authorize timing changes: continuously
+slide C4→F3 in the existing sampler's key labels, hold F3, high-pass it, then
+launch The Hum from canonical beat 232. The root remains 60 (the source's
+actual lead is B3); this explicitly follows the user's piano-roll labels.
+Saved the user's newer stepped draft before editing. The same recipe now has
+nine C4 hits at transition 8–11.75, one crossfaded vowel hold at 12–28.5,
+smoothstep glide 12–16, unfiltered F3 hold 16–24, and 20→6000 Hz high-pass
+24–28. The Hum launches at transition 28 from its unchanged cue 232; incoming
+tempo matches 138.156187 BPM, fader .8→1 over 28–32, outgoing stops at 32,
+authored end 36. Source slice, root, endpoints, cue/loop definitions and song
+grids stay unchanged. Only the requested recipe changed during atomic save.
+
+Added optional `tone_play.filter` / `tone-play-filter.v1` for high-pass/low-pass
+sweeps on the sampler bus including holds and effect tails; exact bypass before
+the start, logarithmic frequency motion, short wet entry and fixed 16-sample
+coefficient cadence. Added optional `pitch_glide.curve: smooth` /
+`tone-play-glide-curve.v1`, Curve and Hold target controls, matching piano-roll
+drawing and a full-length Preview hold. Absent features retain legacy behavior;
+unknown fields, validation, capability guards and Undo are covered.
+
+During this work the user reported Live Queue / Record Set doing nothing.
+Opening now removes the minimized state before showing/raising the existing
+planner. Regression covers minimized/closed reopening with the same queue;
+native macOS open/minimize/reopen also verified via Play order. Existing live
+handoff behavior was explained, not changed: `finishTransition()` stops and
+zeros the outgoing deck, keeps the incoming deck moving and advances the queue.
+
+Build, all 51 CTests and `--selftest` pass. Shared-engine preflight/render passes,
+PCM finite with peak .844; no subjective listening claim. New preview:
+`Recordings/cant-hold-us-to-the-hum-smooth-glide-20261009.mp3`.
+Backup: `~/.gravitino/backups/hum-glide-20261009-d92nmbg9/` (includes unsaved draft
+and latest saved working version). Evidence: `/tmp/gravitino-hum-glide-20261009/`.
+Restarted after all four decks stopped; restored the current 21-entry `f1` queue,
+ready, and read back the exact rendered recipe through IPC. Build is running;
+no commit/push. User's listening review remains pending.
+
+### 2026-10-09 — Can't Hold Us → The Hum pitch-only edit
+
+User rejected the initial generic descending pattern and specified The Hum
+at canonical beat 232 (107.161431 seconds). Corrected the same recipe
+`can-t-hold-us-the-hum-9de7.transition` (`11a0c791-b355-41af-a7eb-3f177cc20d8d`)
+using the chant's stable E3 → D4 → C4 → B3 → E3 pitches. Each existing note
+maps to reference beat `232 + at_beat - 10.25`; pitch slides are represented by
+their stable note targets. Calibrated the sampled syllable to its dominant B3
+fundamental (~246 Hz), not its E harmony or the arbitrary C4 sampler key.
+Root remains 60; sampler pitches are now 53/63/61/60 (-7/+3/+1/0 semitones).
+All 20 starts, durations, velocities, note order and every non-pitch recipe
+byte remain identical to the user's original, including the overlapping hit.
+
+Backup of both the user's original and rejected version:
+`~/.gravitino/backups/cant-hold-us-hum-beat232-20261009-_rwt02we/`.
+Set preflight and shared-engine render passed; corrected 21.11-second preview:
+`Recordings/cant-hold-us-to-the-hum-beat232-corrected-20261009.mp3`.
+PCM finite, peak 0.701; running-app readback confirms corrected pitches.
+Other recipes/catalog/cache hashes unchanged at save. Evidence and pitch map:
+`/tmp/gravitino-hum-beat232-20261009/`. The prior preview is superseded.
+Technical checks and local spectral analysis only; user listening review
+pending. No software change, restart, queue edit, commit or push.
+
+
+### 2026-10-09 — Doja → Industry Baby instrumental tone-play draft
+
+User chose the existing instrumental chop. Created only the separate recipe
+`Transitions/doja-industry-baby-instrumental-tone-play-draft.transition`
+(`a2ac7ec9-0be2-4db5-a9d5-81543361197d`). Preserved the exact full-mix slice
+195.9658454358276–196.713215088306 and its C4 untransposed key. The new draft
+uses an eight-beat, eleven-hit chord teaser (-5, -2, 0 semitones, resolving to
+-5), tone gain .85, and 150 BPM on both decks. Outgoing entry is canonical
+beat 192; original Doja fades across transition 3.75–4, tone occupies 4–12,
+Industry Baby launches from its intro downbeat at 12, and authored end is 20.
+Use KEY LOCK ON. The phrase is an original chord teaser, not a literal horn
+transcription. No existing recipe, grid, permanent cue, loop or audio changed;
+all 229 pre-existing recipes were hash-checked unchanged. Main app stays open.
+
+Validated with the existing set planner and shared-engine offline renderer.
+A 12.8-second WAV/MP3 preview is under `Recordings/Doja to Industry Baby tone play/`.
+Rendered pitch check agrees within .05 semitone; tone phrase RMS is -29.00 dBFS
+versus incoming intro -30.58 dBFS. MP3 peak .6552, finite/no clipping. Technical
+checks only; the user's listening review is pending. Receipt, original snapshot
+and full render are in `/tmp/gravitino-doja-tone-20261009/`. No software code
+change, restart, commit or push.
+
 ### 2026-10-09 — UI lag / process-priority investigation
 
 User reports slow waveforms/controls, not audio dropouts. Read-only diagnostics

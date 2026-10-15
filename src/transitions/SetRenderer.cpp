@@ -55,6 +55,7 @@ bool titleMatches(const QString& title, const QString& query) {
     return (" " + normalizedTitle(title) + " ").contains(" " + normalizedTitle(query) + " ");
 }
 bool matches(const GvtFile& f, bool outgoing, const TrackData& t, const SongCatalog& catalog) {
+    if (f.sourceFormat != TransitionSourceFormat::PortableYaml && t.isAlignedReplacement) return false;
     const auto song = catalog.songIdForEndpoint(f.id, outgoing);
     if (!song.isEmpty()) return song == t.songId;
     return transitionTrackMatchReliable(f, outgoing ? f.from : f.to, t);
@@ -138,6 +139,7 @@ TrackDataPtr setAssetProfile(const TrackData& s)
     p->isrc=s.isrc; p->musicBrainzRecording=s.musicBrainzRecording;
     p->durationSec=s.durationSec; p->audibleDurationSec=s.audibleDurationSec;
     p->bpm=s.bpm; p->firstBeatSec=s.firstBeatSec; p->canonicalBeatOffset=s.canonicalBeatOffset;
+    p->isAlignedReplacement=s.isAlignedReplacement;
     p->fingerprint=s.fingerprint; p->structureFingerprint=s.structureFingerprint;
     p->assetSha256=s.assetSha256; p->songId=s.songId;
     p->camelotKey=s.camelotKey; p->keyName=s.keyName;
@@ -176,12 +178,27 @@ std::vector<TrackDataPtr> readSetCatalog(const QString& requested, QString* erro
         t->durationSec=o.value("durationSec").toDouble(); t->firstBeatSec=o.value("firstBeatSec").toDouble();
         t->audibleDurationSec=o.value("audibleDurationSec").toDouble();
         t->canonicalBeatOffset=o.value("canonicalBeatOffset").toDouble();
+        t->isAlignedReplacement=o.value("alignment").isObject();
         t->fingerprint=o.value("fingerprint").toString(); t->structureFingerprint=o.value("structureFingerprint").toString();
         t->assetSha256=o.value("assetSha256").toString(); t->songId=o.value("songId").toString();
         t->isrc=o.value("isrc").toString(); t->musicBrainzRecording=o.value("musicBrainzRecording").toString();
         const auto cacheRoot = qEnvironmentVariable("GRAVITINO_CACHE_DIR", QDir::homePath() + "/.gravitino/cache");
         const auto key = QCryptographicHash::hash(t->filePath.toUtf8(), QCryptographicHash::Sha1).toHex();
         const auto cache = readJson(cacheRoot + '/' + key + ".json", nullptr);
+        // Beat-editor corrections are saved in the analysis cache immediately;
+        // the catalog can still contain the grid from the previous track load.
+        // Use the effective saved grid only for the same verified asset. Keep
+        // arrangement bindings/offsets from the catalog, and never re-analyze.
+        const auto cachedBpm = cache.value("bpm"), cachedAnchor = cache.value("firstBeatSec");
+        if (cache.value("path").toString() == t->filePath &&
+            !t->assetSha256.isEmpty() && cache.value("assetSha256").toString() == t->assetSha256 &&
+            cachedBpm.isDouble() && cachedAnchor.isDouble() &&
+            std::isfinite(cachedBpm.toDouble()) && cachedBpm.toDouble() > 0 &&
+            std::isfinite(cachedAnchor.toDouble())) {
+            t->bpm = cachedBpm.toDouble();
+            t->firstBeatSec = cachedAnchor.toDouble();
+            t->beatGridSource = cache.value("beatGridSource").toString();
+        }
         const auto cues = cache.value("hotCues").toArray(), loops = cache.value("savedLoops").toArray();
         for (int i=0; i<8; ++i) {
             if (i<cues.size()) t->hotCues[i]=cues[i].toDouble(-1);
@@ -279,6 +296,21 @@ SetRenderPlan planTransitionSet(const SetRenderRequest& r)
             return int(index)<r.assetPaths.size() && !r.assetPaths[int(index)].isEmpty() &&
                 QFileInfo(t->filePath).absoluteFilePath()!=QFileInfo(r.assetPaths[int(index)]).absoluteFilePath();
         });
+        // Explicit set choices always win. For a shared middle song, only use
+        // endpoint defaults that agree; conflicting preferences still ask.
+        if (int(index) >= r.assetPaths.size() || r.assetPaths[int(index)].isEmpty()) {
+            auto preferred = catalog.preferredAsset(f.id, endpoint.from);
+            bool conflict = false;
+            if (!endpoint.from && endpoint.edge + 1 < r.transitions.size() &&
+                plan.outgoingTracks[endpoint.edge + 1] == index) {
+                const auto next = catalog.preferredAsset(r.transitions[endpoint.edge + 1].id, true);
+                conflict = !preferred.isEmpty() && !next.isEmpty() && preferred != next;
+                if (preferred.isEmpty()) preferred = next;
+            }
+            const auto found = std::find_if(candidates.begin(), candidates.end(),
+                [&](const auto& track) { return track->filePath == preferred; });
+            if (!conflict && found != candidates.end()) candidates = {*found};
+        }
         if(candidates.size()!=1) {
             plan.errors << QString("Song %1 (%2): %3").arg(index+1).arg(ref.title,
                 candidates.empty() ? "no compatible local asset" : "multiple compatible files — choose its audio asset");

@@ -26,6 +26,18 @@ for the Pioneer DDJ-FLX4 controller.
 - Mixer: channel faders, 3-band EQ, trim, optional crossfader (OFF by default)
 - Automatic BPM detection and beatgrid
 - Library browser scanning local MP3, FLAC, WAV, and AIFF files (tags via TagLib)
+- **Replacement-audio alignment** — right-click a song → Align replacement
+  audio, or a portable transition → Align replacement audio → Outgoing/Incoming.
+  Match a musical point on two zoomable waveforms, audition A/B, or use the
+  transition's start as the reference. Saves a local binding and transfers the
+  original grid to the new encode; original audio, cues and recipes stay intact.
+  Keep both files and confirm the music stays aligned across the transition
+  sections. Different intro/outro lengths are fine when the needed audio fits;
+  a missing section reports the affected transition. Choose the new asset on load.
+- **Default transition audio** — right-click a transition → Default audio… to
+  choose preferred outgoing/incoming files locally. Confirmed alternate versions
+  receive the same playing-FROM suggestions. Defaults follow folder moves and
+  never replace a compatible song already playing; choose Ask to clear them.
 - **Transition recording & replay** — the headline feature (see
   [docs/TRANSITION_FORMAT.md](docs/TRANSITION_FORMAT.md))
 - **Visual transition authoring** — create or edit an edge on synchronized
@@ -67,6 +79,10 @@ cmake --build build
    playhead without interrupting playback (and leaves a paused deck paused).
    The counter below the disc shows the canonical fractional beat used by
    `.transition` files.
+   Keyboard: **S** toggles left-deck play/pause, **K** toggles right-deck
+   play/pause; **A/D** jump left back/forward 8 beats, **J/L** do the same on
+   the right. These follow the visible Live/Preparation workspace, ignore held
+   key repeats, and do not intercept typing, dialogs, or editor audition.
 3. **Record a transition**: with the outgoing deck playing, hit ● REC, do your
    blend (channel faders, EQ, sync, hot cues — mouse or FLX4), then
    ■ STOP & SAVE and name it. It lands in `~/Music/Gravitino/Transitions/` as
