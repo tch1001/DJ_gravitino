@@ -116,6 +116,14 @@ cmake --build build
    exact property tables, undo/redo, a private MASTER preview, stem preparation,
    automation writing, and crash-recovery drafts. Legacy or endpoint-changing
    edits are always saved as a new `.transition`.
+   Use **OUT / SAMPLE — Choose…** or **IN — Choose…** above the timeline to
+   select compatible audio for this editor without rewriting the recipe or
+   library defaults. Choose **Different song / new entry** to reuse the same
+   action sequence as a separate variant: set the new song's entry beat, then
+   refine its cues/loops and audition. Action times and tone-note rhythms stay
+   unchanged; source positions shift together and tempo ratios retain playback
+   BPM. Tone play samples the selected outgoing song. Review the slice and
+   musical phrasing before saving; this does not make different songs equivalent.
 7. **Record a whole set**: choose **Record set…** in the transition library or
    **Transitions ▸ Record Set to WAV…**. Check transitions and add them to the
    ordered queue, or paste one song per line into **From song list…**. Missing

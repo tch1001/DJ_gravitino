@@ -60,6 +60,7 @@ add_library(gvtcore STATIC
     src/transitions/TransitionRecorder.cpp
     src/transitions/TransitionPlayer.cpp
     src/transitions/TransitionPlayback.cpp
+    src/transitions/TransitionRetarget.cpp
     src/transitions/TransitionPreview.cpp
     src/transitions/SetRenderer.cpp
     src/transitions/LiveSetSession.cpp

@@ -31,6 +31,8 @@
 #include <QElapsedTimer>
 #include <QFile>
 #include <QImage>
+#include <QInputDialog>
+#include <QMessageBox>
 #include <QJsonDocument>
 #include <QJsonArray>
 #include <QMimeData>
@@ -1900,6 +1902,195 @@ void editor_waits_for_the_preferred_audio_instead_of_auditioning_another_encode(
     qputenv("GRAVITINO_CACHE_DIR", oldCache);
 }
 
+void editor_audio_choices_distinguish_compatible_encodes_from_new_song_variants(QApplication& app)
+{
+    using namespace gvt;
+    QTemporaryDir dir;
+    const auto oldCatalog = qgetenv("GRAVITINO_CATALOG_PATH"), oldCache = qgetenv("GRAVITINO_CACHE_DIR");
+    const auto oldDrafts = qgetenv("GRAVITINO_DRAFTS_DIR");
+    qputenv("GRAVITINO_CATALOG_PATH", dir.filePath("catalog.json").toUtf8());
+    qputenv("GRAVITINO_CACHE_DIR", dir.filePath("cache").toUtf8());
+    qputenv("GRAVITINO_DRAFTS_DIR", dir.filePath("drafts").toUtf8());
+    {
+        auto a = makeTrack("Same title", "gvfp1:picker-original"), b = makeTrack("Incoming", "gvfp1:picker-incoming");
+        auto alternate = makeTrack("Same title", "gvfp1:picker-alternate"), other = makeTrack("Other song", "gvfp1:picker-other");
+        a->filePath = dir.filePath("original.wav"); b->filePath = dir.filePath("incoming.wav");
+        alternate->filePath = dir.filePath("high-quality.wav"); other->filePath = dir.filePath("new-song.wav");
+        other->bpm = 90;
+        const std::array tracks{a, b, alternate, other};
+        for (size_t t = 0; t < tracks.size(); ++t)
+            for (size_t i = 0; i < tracks[t]->pcm.size(); ++i)
+                tracks[t]->pcm[i] = .08f * static_cast<float>(std::sin(i * (.02 + .01 * t)));
+        const auto bytes = [](const QString& path) {
+            QFile f(path);
+            if (!f.open(QIODevice::ReadOnly)) return QByteArray{};
+            return f.readAll();
+        };
+        TrackLibrary library; QString error;
+        for (const auto& track : tracks) {
+            QFile f(track->filePath); CHECK(f.open(QIODevice::WriteOnly)); f.write("audio fixture"); f.close();
+            track->songId = library.songCatalog()->registerAsset(*track);
+            CHECK(library.songCatalog()->confirmBinding(track->filePath, track->songId, 0, &error));
+        }
+        CHECK(library.songCatalog()->confirmBinding(alternate->filePath, a->songId, 0, &error));
+        alternate->songId = a->songId;
+        detail::setLibraryAnalyzerForTesting(library, [=](const QString& path, QString*, const detail::AnalysisProgress&) {
+            for (const auto& track : tracks) if (track->filePath == path) return track;
+            return TrackDataPtr{};
+        });
+        library.setAutoLoadingPaused(false); library.scanFolder(dir.path());
+        const auto wait = [&](const auto& predicate) {
+            QElapsedTimer timer; timer.start();
+            while (!predicate() && timer.elapsed() < 5000) { app.processEvents(); QThread::msleep(1); }
+            return predicate();
+        };
+        CHECK(wait([&] { int ready = 0; for (int row = 0; row < library.trackCount(); ++row) if (library.trackAt(row)) ++ready; return ready == 4; }));
+        TransitionStore store; store.setSongCatalog(library.songCatalog());
+        auto file = setFixtureTransition(a, b);
+        file.initialTo.playing = true; file.initialTo.fader = .3;
+        file.tonePlay = TonePlayPattern{};
+        file.tonePlay->sourceStartBeat = 2; file.tonePlay->sourceEndBeat = 2.5;
+        file.tonePlay->notes = {{0, .125, 60, .7}};
+        CHECK(!store.save(file, &error).isEmpty());
+        CHECK(library.songCatalog()->confirmEndpointBinding(file.id, true, a->songId, &error));
+        CHECK(library.songCatalog()->confirmEndpointBinding(file.id, false, b->songId, &error));
+        const auto sourceBytes = bytes(file.filePath), catalogBytes = bytes(library.songCatalog()->path());
+        const auto cues = a->hotCues;
+        ControlBus bus; AudioEngine engine(&bus);
+        engine.deck(0).loadTrack(a); engine.deck(1).loadTrack(b);
+        TransitionEditorWindow editor(&engine, &library, &store, nullptr, nullptr);
+        editor.openTransition(file);
+        auto* document = editor.findChild<TransitionEditorDocument*>();
+        auto* out = editor.findChild<QPushButton*>("transitionEditorChooseOutgoingAudio");
+        auto* in = editor.findChild<QPushButton*>("transitionEditorChooseIncomingAudio");
+        auto* outLabel = editor.findChild<QLabel*>("transitionEditorOutgoingAudio");
+        auto* inLabel = editor.findChild<QLabel*>("transitionEditorIncomingAudio");
+        CHECK(document && out && in && outLabel && inLabel);
+        const auto choose = [&](QPushButton* button, const QString& path, bool variant, bool apply) {
+            QTimer::singleShot(0, &editor, [&] {
+                auto* dialog = editor.findChild<QDialog*>("editorAudioChoiceDialog"); CHECK(dialog); if (!dialog) return;
+                auto* mode = dialog->findChild<QComboBox*>("editorAudioMode");
+                auto* table = dialog->findChild<QTableWidget*>("editorAudioCandidates");
+                auto* use = dialog->findChild<QPushButton*>("editorAudioUse");
+                auto* entry = dialog->findChild<QDoubleSpinBox*>("editorAudioEntryBeat");
+                CHECK(mode && table && use && entry);
+                if (!mode || !table || !use || !entry) { dialog->reject(); return; }
+                mode->setCurrentIndex(variant ? 1 : 0);
+                for (int row = 0; row < table->rowCount(); ++row) {
+                    if (!variant && table->item(row, 0)->data(Qt::UserRole).toString() == other->filePath)
+                        CHECK(table->isRowHidden(row));
+                    if (table->item(row, 0)->data(Qt::UserRole).toString() == path) table->setCurrentCell(row, 0);
+                }
+                entry->setValue(4);
+                CHECK(use->isEnabled());
+                if (variant) { app.processEvents(); dialog->grab().save("/tmp/gravitino-editor-song-chooser.png"); }
+                if (apply) {
+                    use->click();
+                    CHECK(!dialog->isVisible());
+                }
+                if (dialog->isVisible()) dialog->reject();
+            });
+            if (button) button->click();
+        };
+        choose(out, alternate->filePath, false, true);
+        CHECK(outLabel && outLabel->text().contains("high-quality.wav"));
+        CHECK(document && !document->isDirty());
+        CHECK(transitionSerialize(document->file()) == transitionSerialize(file));
+        CHECK(bytes(library.songCatalog()->path()) == catalogBytes);
+        choose(in, other->filePath, true, false);
+        CHECK(!document->isDirty() && inLabel->text().contains("incoming.wav"));
+        choose(in, other->filePath, true, true);
+        CHECK(document->isDirty() && document->file().id != file.id);
+        CHECK(inLabel->text().contains("new-song.wav") && outLabel->text().contains("high-quality.wav"));
+        CHECK(document->file().to.title == other->title && document->file().anchorToBeat == 4);
+        CHECK(std::abs(document->file().initialTo.tempoRatio * other->bpm - 120) < 1e-10);
+        CHECK(document->file().events[0].beat == file.events[0].beat);
+        CHECK(serializeTonePlay(*document->file().tonePlay) == serializeTonePlay(*file.tonePlay));
+        CHECK(engine.deck(0).track() == a && engine.deck(1).track() == b);
+        CHECK(a->hotCues == cues && bytes(file.filePath) == sourceBytes);
+        CHECK(bytes(library.songCatalog()->path()) == catalogBytes);
+        // Both chosen songs and the outgoing sample must reach the actual
+        // preview ring, not merely update labels while auditioning old PCM.
+        {
+            ControlBus referenceBus; AudioEngine reference(&referenceBus);
+            TransitionPlayer referencePlayer(&referenceBus, &reference);
+            reference.deck(0).loadTrack(alternate); reference.deck(1).loadTrack(other);
+            copyTransitionPlaybackContext(engine, 0, referenceBus, reference);
+            const auto variant = document->file();
+            prepareTransitionSetup(referenceBus, reference, variant, 0);
+            positionTransitionPerform(reference, variant, 0);
+            transitionPlayerUseExternalClock(&referencePlayer, true);
+            CHECK(referencePlayer.arm(variant, 0, false, &error));
+            referenceBus.dispatch({0, ControlId::Play, 1}, Origin::Replay);
+            auto* play = editor.findChild<QPushButton*>("transitionEditorPlay");
+            auto* stop = editor.findChild<QPushButton*>("transitionEditorStop");
+            CHECK(play && stop);
+            if (play && stop) {
+                play->click(); CHECK(engine.exclusivePreviewActive());
+                std::array<float, 3072> expected{}, actual{};
+                double beat = 0;
+                for (int frame = 0; frame < 1536;) {
+                    transitionPlayerAdvanceToBeat(&referencePlayer, beat);
+                    const auto bpm = reference.deck(0).effectiveBpm();
+                    const int frames = transitionRenderFrames(variant, beat, bpm, *variant.endBeat, std::min(256, 1536 - frame));
+                    reference.renderOffline(expected.data() + 2 * frame, frames);
+                    beat += frames * bpm / (kSampleRate * 60.0); frame += frames;
+                }
+                engine.renderOffline(actual.data(), 1536);
+                double maxError = 0, energy = 0;
+                for (size_t i = 0; i < actual.size(); ++i) {
+                    maxError = std::max(maxError, double(std::abs(actual[i] - expected[i])));
+                    energy += std::abs(actual[i]);
+                }
+                CHECK(maxError < 1e-6 && energy > 1);
+                stop->click(); CHECK(!engine.exclusivePreviewActive());
+                CHECK(engine.deck(0).track() == a && engine.deck(1).track() == b);
+                CHECK(engine.deck(0).positionSec() == 0 && engine.deck(1).positionSec() == 0);
+            }
+        }
+        document->undoStack()->undo();
+        CHECK(document->file().id == file.id && inLabel->text().contains("incoming.wav"));
+        CHECK(outLabel->text().contains("high-quality.wav"));
+        document->undoStack()->redo();
+        CHECK(inLabel->text().contains("new-song.wav"));
+        const auto draftPath = dir.filePath("drafts/" + file.id + ".draft.json");
+        CHECK(wait([&] { return QFileInfo::exists(draftPath); }));
+        CHECK(!QFileInfo::exists(dir.filePath("drafts/" + document->file().id + ".draft.json")));
+        const auto draft = QJsonDocument::fromJson(bytes(draftPath)).object();
+        CHECK(draft.value("editor_audio").toObject().value("outgoing").toString() == alternate->filePath);
+        const auto variantId = document->file().id;
+        document->reset(file); // Simulate reopening saved source after interruption.
+        QTimer::singleShot(0, &editor, [&] {
+            auto* prompt = editor.findChild<QMessageBox*>(); CHECK(prompt);
+            if (prompt && prompt->button(QMessageBox::Yes)) prompt->button(QMessageBox::Yes)->click();
+        });
+        editor.openTransition(file);
+        CHECK(document->isDirty() && document->file().id == variantId);
+        CHECK(inLabel->text().contains("new-song.wav") && outLabel->text().contains("high-quality.wav"));
+        QTimer::singleShot(0, &editor, [&] {
+            auto* input = editor.findChild<QInputDialog*>(); CHECK(input);
+            if (input) { input->setTextValue("Picker variant fixture"); input->accept(); }
+        });
+        CHECK(QMetaObject::invokeMethod(&editor, "save", Qt::DirectConnection));
+        const auto saved = document->file();
+        CHECK(!document->isDirty() && saved.id != file.id && saved.filePath != file.filePath);
+        CHECK(bytes(file.filePath) == sourceBytes && a->hotCues == cues);
+        CHECK(store.endpointSongBinding(file, false) == b->songId);
+        CHECK(store.endpointSongBinding(saved, false) == other->songId);
+        CHECK(store.preferredAsset(saved, true) == alternate->filePath);
+        CHECK(store.preferredAsset(saved, false) == other->filePath);
+        CHECK(!QFileInfo::exists(draftPath));
+        editor.openTransition(saved);
+        CHECK(outLabel->text().contains("high-quality.wav") && inLabel->text().contains("new-song.wav"));
+        editor.resize(1100, 700); app.processEvents();
+        CHECK(out->isVisible() && in->isVisible());
+        editor.grab().save("/tmp/gravitino-editor-audio-selectors.png");
+        editor.close();
+    }
+    qputenv("GRAVITINO_CATALOG_PATH", oldCatalog); qputenv("GRAVITINO_CACHE_DIR", oldCache);
+    qputenv("GRAVITINO_DRAFTS_DIR", oldDrafts);
+}
+
 void editor_drag_guides_follow_the_marker_not_the_pointer(QApplication& app)
 {
     using namespace gvt;
@@ -2294,6 +2485,7 @@ int main(int argc, char** argv)
         editor_audio_matches_perform_and_explains_the_two_beat_rulers(app);
         editor_audio_matches_perform_and_explains_the_two_beat_rulers(app, true);
         editor_waits_for_the_preferred_audio_instead_of_auditioning_another_encode(app);
+        editor_audio_choices_distinguish_compatible_encodes_from_new_song_variants(app);
         tone_workspace_edits_notes_without_touching_automation_or_original_files(app);
         editor_event_types_and_auto_apply_keep_the_selected_action(app);
         editor_add_loop_schedules_transport_and_undo_as_one_edit(app);

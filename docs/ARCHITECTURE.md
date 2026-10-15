@@ -742,6 +742,30 @@ concurrent document edits block stale draft application. Leaving offers an
 explicit apply/discard/cancel choice. Only Save writes the transition, and
 identity/endpoint changes still require Save As. Endpoint edits and Undo/Redo
 re-resolve preview assets to avoid auditioning the previous endpoint's audio.
+The visible OUT / SAMPLE and IN selectors distinguish two operations. A
+compatible encode changes session-local audio only, verified through the same
+catalog endpoint matcher as loading; it does not edit the recipe or defaults.
+A different-song/entry substitution uses the widget-free `TransitionRetarget`
+helper, shifts that endpoint's source coordinates by one constant beat offset
+(anchor, initial positions, semantic/legacy cues, loops, outgoing tone slice and
+vowel region), and rescales initial/timeline tempo ratios by old/new native BPM.
+It preserves elapsed event/note timing, IDs, non-tempo controls and other-side
+coordinates. The existing format validator rejects unsupported ratios instead
+of clipping. Legacy files must first be saved as portable copies. No structural
+or musical equivalence is inferred, and the chooser asks users to review the
+slice/phrasing and audition the result.
+Variant edits receive a new UUID, are undoable and force Save As; the original
+bindings cannot resolve a different-song variant back onto its old source.
+Endpoint-profile-scoped session choices feed both waveforms, the outgoing sampler
+and the existing preview worker, including Undo/Redo. Switching stops preview
+before replacing pointers and clears affected stems. Choosing an unready file
+prioritizes library analysis. Paths distinguish duplicate titles, pending field
+edits are protected, and Cancel does not mutate anything. Saving a new copy
+records confirmed bindings/default assets only for its new UUID so reopening
+uses the same files. Failure to persist those local choices is reported separately
+from a successfully saved recipe. Recovery drafts keep the original source ID
+as their lookup key even while a variant's UUID changes; local `editor_audio`
+paths preserve validated ready choices. `GRAVITINO_DRAFTS_DIR` isolates draft tests.
 Its stacked waveforms are projected through a derived per-deck transport trace
 rather than a linear anchor offset. Audible loop passes therefore unroll on the
 monotonic transition clock with repeated canonical beat grids and pass badges;

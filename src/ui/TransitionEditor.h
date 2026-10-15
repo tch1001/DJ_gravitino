@@ -215,6 +215,7 @@ private:
     void refreshDefinitionPosition();
     void applyDefinitionPosition();
     void setEndpoint(bool outgoing);
+    void rememberEditorAudio(const GvtFile& file, bool outgoing, TrackDataPtr track);
     void addCue();
     void addLoop();
     void showLoopDialog(Role role, double when);
@@ -252,10 +253,19 @@ private:
     std::unique_ptr<Preview> preview_;
     TrackDataPtr outgoing_;
     TrackDataPtr incoming_;
+    struct EditorAudioChoice {
+        bool outgoing;
+        GvtTrackRef endpoint;
+        TrackDataPtr track;
+    };
+    std::vector<EditorAudioChoice> editorAudioChoices_;
+    QPushButton* outgoingAudioButton_ = nullptr;
+    QPushButton* incomingAudioButton_ = nullptr;
     QSet<QString> cachedStemRequests_;
     StemSetPtr outgoingStems_;
     StemSetPtr incomingStems_;
     QString sourcePath_;
+    QString sourceId_; // stable recovery key while an unsaved variant changes UUID
     QString originalName_;
     QByteArray sourceHash_;
     QAction* reloadSavedAction_ = nullptr;

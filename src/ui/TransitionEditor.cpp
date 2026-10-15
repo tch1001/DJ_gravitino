@@ -17,6 +17,7 @@
 #include "../transitions/TransitionPreview.h"
 #include "../transitions/TransitionEventSummary.h"
 #include "../transitions/TransitionTransportTrace.h"
+#include "../transitions/TransitionRetarget.h"
 
 #include <QAction>
 #include <QAbstractButton>
@@ -1679,6 +1680,21 @@ void TransitionEditorWindow::buildUi()
     connect(prepareStemsButton_, &QPushButton::clicked, this,
             &TransitionEditorWindow::prepareRequiredStems);
 
+    auto* audioRow = new QHBoxLayout;
+    outgoingAudioButton_ = new QPushButton(central);
+    incomingAudioButton_ = new QPushButton(central);
+    outgoingAudioButton_->setObjectName("transitionEditorChooseOutgoingAudio");
+    incomingAudioButton_->setObjectName("transitionEditorChooseIncomingAudio");
+    for (auto* button : {outgoingAudioButton_, incomingAudioButton_}) {
+        button->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+        button->setMinimumWidth(150);
+        button->setMinimumHeight(28);
+        audioRow->addWidget(button, 1);
+    }
+    root->addLayout(audioRow);
+    connect(outgoingAudioButton_, &QPushButton::clicked, this, [this] { setEndpoint(true); });
+    connect(incomingAudioButton_, &QPushButton::clicked, this, [this] { setEndpoint(false); });
+
     auto* mainSplit = new QSplitter(Qt::Horizontal, central);
     auto* workspaceTabs = new QTabWidget(mainSplit);
     workspaceTabs->setObjectName("transitionEditorWorkspace");
@@ -1807,7 +1823,7 @@ void TransitionEditorWindow::buildUi()
     outgoingTrackLabel_ = new QLabel(outgoingBox);
     outgoingTrackLabel_->setObjectName("transitionEditorOutgoingAudio");
     outgoingTrackLabel_->setWordWrap(true);
-    auto* changeOutgoing = new QPushButton(tr("Change…"), outgoingBox);
+    auto* changeOutgoing = new QPushButton(tr("Choose audio…"), outgoingBox);
     outgoingLayout->addWidget(outgoingTrackLabel_, 1);
     outgoingLayout->addWidget(changeOutgoing);
     detailsLayout->addWidget(outgoingBox);
@@ -1816,7 +1832,7 @@ void TransitionEditorWindow::buildUi()
     incomingTrackLabel_ = new QLabel(incomingBox);
     incomingTrackLabel_->setObjectName("transitionEditorIncomingAudio");
     incomingTrackLabel_->setWordWrap(true);
-    auto* changeIncoming = new QPushButton(tr("Change…"), incomingBox);
+    auto* changeIncoming = new QPushButton(tr("Choose audio…"), incomingBox);
     incomingLayout->addWidget(incomingTrackLabel_, 1);
     incomingLayout->addWidget(changeIncoming);
     detailsLayout->addWidget(incomingBox);
@@ -2511,6 +2527,10 @@ GvtTrackRef TransitionEditorWindow::trackReference(const TrackData& track) const
 TrackDataPtr TransitionEditorWindow::resolveTrack(const GvtFile& file,
                                                   bool outgoing) const
 {
+    const auto& endpoint = outgoing ? file.from : file.to;
+    for (auto choice = editorAudioChoices_.rbegin(); choice != editorAudioChoices_.rend(); ++choice)
+        if (choice->outgoing == outgoing && choice->track &&
+            sameEndpointProfile(choice->endpoint, endpoint)) return choice->track;
     TrackDataPtr best;
     const QString preferred = store_ ? store_->preferredAsset(file, outgoing) : QString();
     if (library_ && !preferred.isEmpty() && QFileInfo(preferred).isReadable()) {
@@ -2556,6 +2576,16 @@ TrackDataPtr TransitionEditorWindow::resolveTrack(const GvtFile& file,
             consider(liveEngine_->deck(deck).track());
     }
     return best;
+}
+
+void TransitionEditorWindow::rememberEditorAudio(const GvtFile& file, bool outgoing, TrackDataPtr track)
+{
+    if (!track) return;
+    const auto& endpoint = outgoing ? file.from : file.to;
+    std::erase_if(editorAudioChoices_, [&](const EditorAudioChoice& choice) {
+        return choice.outgoing == outgoing && sameEndpointProfile(choice.endpoint, endpoint);
+    });
+    editorAudioChoices_.push_back({outgoing, endpoint, std::move(track)});
 }
 
 bool TransitionEditorWindow::chooseEndpoints(TrackDataPtr& outgoing,
@@ -2688,6 +2718,7 @@ bool TransitionEditorWindow::createTransition()
     }
     outgoing_ = outgoing;
     incoming_ = incoming;
+    editorAudioChoices_.clear();
     outgoingStems_.reset();
     incomingStems_.reset();
     cachedStemRequests_.clear();
@@ -2701,7 +2732,9 @@ void TransitionEditorWindow::openTransition(const GvtFile& original)
         !ensureCanDiscard())
         return;
     GvtFile file = original;
+    editorAudioChoices_.clear();
     sourcePath_ = original.filePath;
+    sourceId_ = original.id;
     sourceHash_ = fileHash(sourcePath_);
     const bool restoredDraft = maybeResolveDraft(file);
     const bool draftRequiresCopy = restoredDraft &&
@@ -2732,8 +2765,9 @@ void TransitionEditorWindow::setWorkingFile(const GvtFile& file, bool isNew)
     requiresSaveAs_ = false;
     if (isNew) {
         sourcePath_.clear();
+        sourceId_.clear();
         sourceHash_.clear();
-    }
+    } else sourceId_ = file.id;
     selectedEvent_ = -1;
     originalName_ = file.name;
     fieldsEditor_->setDocument(file, true);
@@ -2777,6 +2811,16 @@ void TransitionEditorWindow::refreshUi()
     };
     outgoingTrackLabel_->setText(endpointText(file.from, outgoing_));
     incomingTrackLabel_->setText(endpointText(file.to, incoming_));
+    const auto audioButton = [&](QPushButton* button, bool outgoing, const TrackDataPtr& track) {
+        const auto& endpoint = outgoing ? file.from : file.to;
+        const auto title = track ? QFileInfo(track->filePath).fileName() : endpoint.title;
+        button->setText((outgoing ? tr("OUT / SAMPLE · ") : tr("IN · ")) +
+                        title.left(70) + tr(" — Choose…"));
+        button->setToolTip((track ? track->filePath + '\n' : QString()) +
+            tr("Choose a compatible audio version for this editor, or reuse the action sequence with a different song as a new transition. Tone play samples the outgoing track."));
+    };
+    audioButton(outgoingAudioButton_, true, outgoing_);
+    audioButton(incomingAudioButton_, false, incoming_);
     const double incomingBpm = file.to.bpm * file.initialTo.tempoRatio;
     incomingBpmEdit_->setText(QString::number(incomingBpm, 'g', QLocale::FloatingPointShortest));
     incomingTempoEdit_->setText(QString::number(file.initialTo.tempoRatio, 'g', QLocale::FloatingPointShortest));
@@ -4111,49 +4155,178 @@ void TransitionEditorWindow::updateYamlFromModel()
 
 void TransitionEditorWindow::setEndpoint(bool outgoing)
 {
-    QStringList names;
-    std::vector<TrackDataPtr> tracks;
-    for (int row = 0; library_ && row < library_->trackCount(); ++row) {
-        const TrackDataPtr track = library_->trackAt(row);
-        if (!track) continue;
-        tracks.push_back(track);
-        names.append(track->artist.isEmpty()
-                         ? track->title
-                         : QStringLiteral("%1 — %2").arg(track->artist, track->title));
+    if (!library_) return;
+    if (detailsPending_ || eventInspectorPending_ || fieldsEditor_->hasPendingChanges() ||
+        yamlEdit_->document()->isModified()) {
+        QMessageBox::information(this, tr("Apply pending edits first"),
+            tr("Apply or discard the pending inspector/YAML fields before changing audio. Your edits have been kept."));
+        return;
     }
-    bool accepted = false;
-    const QString selected = QInputDialog::getItem(
-        this, outgoing ? tr("Change outgoing endpoint")
-                       : tr("Change incoming endpoint"),
-        tr("Canonical song arrangement"), names, 0, false, &accepted);
-    if (!accepted) return;
-    const int index = names.indexOf(selected);
-    if (index < 0) return;
-    const TrackDataPtr track = tracks[static_cast<std::size_t>(index)];
-    const GvtTrackRef ref = trackReference(*track);
-    document_->mutate(outgoing ? tr("Change outgoing endpoint")
-                               : tr("Change incoming endpoint"),
-                      [outgoing, ref](GvtFile& file) {
-        if (outgoing) file.from = ref;
-        else file.to = ref;
+    const auto original = document_->file();
+    const auto compatible = [&](const TrackData& track) {
+        // Session choices remain valid after a variant gets a new UUID; the
+        // unchanged endpoint profile is the proof captured at selection time.
+        for (const auto& choice : editorAudioChoices_)
+            if (choice.outgoing == outgoing && choice.track && choice.track->filePath == track.filePath &&
+                sameEndpointProfile(choice.endpoint, outgoing ? original.from : original.to)) return true;
+        return store_ ? store_->matchesEndpoint(original, outgoing, track)
+                      : transitionTrackMatchReliable(original, outgoing ? original.from : original.to, track);
+    };
+    QDialog dialog(this);
+    dialog.setObjectName("editorAudioChoiceDialog");
+    dialog.setWindowTitle(outgoing ? tr("Outgoing audio / tone-play sample") : tr("Incoming audio"));
+    dialog.resize(840, 540);
+    auto* layout = new QVBoxLayout(&dialog);
+    auto* mode = new QComboBox(&dialog); mode->setObjectName("editorAudioMode");
+    mode->addItem(tr("Compatible versions — keep this recipe unchanged"));
+    mode->addItem(tr("Different song / new entry — create a transition variant"));
+    layout->addWidget(mode);
+    auto* help = new QLabel(&dialog); help->setWordWrap(true);
+    help->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Minimum);
+    layout->addWidget(help);
+    auto* search = new QLineEdit(&dialog); search->setObjectName("editorAudioSearch");
+    search->setPlaceholderText(tr("Search song, artist or file path…")); search->setClearButtonEnabled(true);
+    layout->addWidget(search);
+    auto* table = new QTableWidget(0, 4, &dialog); table->setObjectName("editorAudioCandidates");
+    table->setHorizontalHeaderLabels({tr("Song / artist"), tr("Audio file"), tr("Native BPM"), tr("Status")});
+    table->setSelectionBehavior(QAbstractItemView::SelectRows);
+    table->setSelectionMode(QAbstractItemView::SingleSelection);
+    table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    table->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
+    table->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Stretch);
+    table->horizontalHeader()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
+    table->horizontalHeader()->setSectionResizeMode(3, QHeaderView::ResizeToContents);
+    layout->addWidget(table, 1);
+    auto* entryRow = new QHBoxLayout;
+    auto* entryLabel = new QLabel(tr("New song entry (canonical beat)"), &dialog);
+    auto* entry = new QDoubleSpinBox(&dialog); entry->setObjectName("editorAudioEntryBeat");
+    entry->setRange(-1000000, 1000000); entry->setDecimals(6); entry->setSingleStep(1);
+    entry->setValue(outgoing ? original.anchorFromBeat : original.anchorToBeat);
+    entry->setToolTip(tr("Moves this song's cues, loops and sample slice by the same beat offset. Timeline action times and note rhythms stay unchanged."));
+    entryRow->addWidget(entryLabel); entryRow->addWidget(entry); layout->addLayout(entryRow);
+    auto* errorLabel = new QLabel(&dialog); errorLabel->setWordWrap(true);
+    errorLabel->setObjectName("editorAudioChoiceStatus"); layout->addWidget(errorLabel);
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Apply | QDialogButtonBox::Cancel, &dialog);
+    auto* use = buttons->button(QDialogButtonBox::Apply); use->setObjectName("editorAudioUse");
+    layout->addWidget(buttons);
+    const auto selectedRow = [&] {
+        const auto* item = table->item(table->currentRow(), 0);
+        if (!item || table->isRowHidden(table->currentRow())) return -1;
+        const auto path = item->data(Qt::UserRole).toString();
+        for (int row = 0; row < library_->trackCount(); ++row)
+            if (library_->pathAt(row) == path) return row;
+        return -1;
+    };
+    const auto refresh = [&] {
+        const bool variant = mode->currentIndex() == 1;
+        entry->setVisible(variant); entryLabel->setVisible(variant);
+        help->setText(variant
+            ? tr("Reuse the same action timings and tone-play notes on another song. Playback BPM is preserved; source cues/loops/slice move relative to the new entry. Review musical phrasing, key and slice boundaries, then audition. Save creates a separate transition; this does not declare the songs equivalent.")
+            : tr("Choose the file used by the waveforms, sampler and preview in this editor. The recipe and saved library defaults are unchanged. Tone play samples the outgoing audio."));
+        const int row = selectedRow();
+        const bool ready = row >= 0 && bool(library_->trackAt(row));
+        const bool active = row >= 0 && library_->index(row, 5).data(TrackLibrary::AnalysisActiveRole).toBool();
+        use->setEnabled(row >= 0 && (ready || !active));
+        use->setText(ready ? (variant ? tr("Create variant") : tr("Use audio"))
+                          : active ? tr("Preparing…") : tr("Prepare selected song"));
+        if (row >= 0 && table->currentRow() >= 0)
+            table->item(table->currentRow(), 3)->setText(library_->index(row, 5).data().toString());
+    };
+    const auto filter = [&] {
+        for (int row = 0; row < table->rowCount(); ++row) {
+            const auto* item = table->item(row, 0);
+            const bool hidden = (!mode->currentIndex() && !item->data(Qt::UserRole + 1).toBool()) ||
+                !item->data(Qt::UserRole + 2).toString().contains(search->text(), Qt::CaseInsensitive);
+            table->setRowHidden(row, hidden);
+        }
+        errorLabel->clear(); refresh();
+    };
+    const auto current = outgoing ? outgoing_ : incoming_;
+    for (int row = 0; row < library_->trackCount(); ++row) {
+        const auto profile = library_->profileAt(row);
+        if (!profile || !QFileInfo(profile->filePath).isReadable()) continue;
+        const int index = table->rowCount(); table->insertRow(index);
+        auto* name = new QTableWidgetItem(profile->title + (profile->artist.isEmpty() ? QString() : " — " + profile->artist));
+        name->setData(Qt::UserRole, profile->filePath);
+        name->setData(Qt::UserRole + 1, compatible(*profile));
+        name->setData(Qt::UserRole + 2, name->text() + '\n' + profile->filePath);
+        table->setItem(index, 0, name);
+        auto* path = new QTableWidgetItem(QFileInfo(profile->filePath).fileName());
+        path->setToolTip(profile->filePath); table->setItem(index, 1, path);
+        table->setItem(index, 2, new QTableWidgetItem(profile->bpm > 0 ? QString::number(profile->bpm, 'f', 3) : tr("Unknown")));
+        table->setItem(index, 3, new QTableWidgetItem(library_->index(row, 5).data().toString()));
+        if (current && current->filePath == profile->filePath) table->setCurrentCell(index, 0);
+    }
+    connect(search, &QLineEdit::textChanged, &dialog, filter);
+    connect(mode, &QComboBox::currentIndexChanged, &dialog, filter);
+    connect(table, &QTableWidget::itemSelectionChanged, &dialog, refresh);
+    QTimer timer; timer.setInterval(250);
+    connect(&timer, &QTimer::timeout, &dialog, refresh); timer.start();
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    connect(use, &QPushButton::clicked, &dialog, [&] {
+        const int row = selectedRow(); if (row < 0) return;
+        const auto track = library_->trackAt(row);
+        if (!track) { library_->prioritizeAnalysis(row); refresh(); return; }
+        if (transitionSerialize(original) != transitionSerialize(document_->file())) {
+            errorLabel->setText(tr("The document changed while choosing audio. Cancel and reopen this chooser.")); return;
+        }
+        if (!QFileInfo(track->filePath).isReadable()) {
+            errorLabel->setText(tr("The selected audio file is no longer available.")); return;
+        }
+        const bool variant = mode->currentIndex() == 1;
+        GvtFile updated = original;
+        if (variant) {
+            const double seconds = track->secAtCanonicalBeat(entry->value());
+            if (seconds < 0 || seconds >= track->durationSec) {
+                errorLabel->setText(tr("Choose an entry beat inside the new song. Cues and slice boundaries can be refined afterward.")); return;
+            }
+            QString error;
+            if (!retargetTransitionEndpoint(original, outgoing, trackReference(*track), entry->value(), updated, &error)) {
+                errorLabel->setText(error); return;
+            }
+            // Do not let the source transition's confirmed song bindings force
+            // resolution back to the old audio. Undo restores the old identity.
+            updated.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+            updated.legacySourceId.clear();
+            auto legacy = updated.extensions.value("gravitino.legacy").toObject();
+            legacy.remove("source_id");
+            if (legacy.isEmpty()) updated.extensions.remove("gravitino.legacy");
+            else updated.extensions.insert("gravitino.legacy", legacy);
+        } else if (!compatible(*track)) {
+            errorLabel->setText(tr("This file is not a confirmed compatible version. Align it first, or choose Different song to create a variant.")); return;
+        }
+        stopPreview();
+        rememberEditorAudio(original, true, outgoing_);
+        rememberEditorAudio(original, false, incoming_);
+        rememberEditorAudio(updated, !outgoing, outgoing ? incoming_ : outgoing_);
+        rememberEditorAudio(updated, outgoing, track);
+        if (outgoing) outgoingStems_.reset(); else incomingStems_.reset();
+        cachedStemRequests_.clear();
+        if (variant) {
+            requiresSaveAs_ = true;
+            document_->apply(updated, outgoing ? tr("Reuse sequence with another outgoing song")
+                                              : tr("Reuse sequence with another incoming song"));
+        }
+        outgoing_ = resolveTrack(document_->file(), true);
+        incoming_ = resolveTrack(document_->file(), false);
+        timeline_->setTracks(outgoing_, incoming_);
+        refreshUi();
+        statusBar()->showMessage(variant
+            ? tr("Variant ready to edit. Review cues/loops and the tone slice, then audition. Save As protects the original.")
+            : tr("Editor audio changed. Recipe and library defaults are unchanged."), 8000);
+        dialog.accept();
     });
-    if (outgoing) outgoing_ = track; else incoming_ = track;
-    if (outgoing) outgoingStems_.reset(); else incomingStems_.reset();
-    cachedStemRequests_.clear();
-    timeline_->setTracks(outgoing_, incoming_);
-    requiresSaveAs_ = true;
-    statusBar()->showMessage(
-        tr("Changing a canonical endpoint requires Save As; the original is protected."),
-        6000);
+    filter();
+    dialog.exec();
 }
 
 QString TransitionEditorWindow::draftPath() const
 {
-    QString base = document_->file().id;
+    QString base = sourcePath_.isEmpty() ? document_->file().id : sourceId_;
     if (base.isEmpty()) base = QString::fromLatin1(
         QCryptographicHash::hash(sourcePath_.toUtf8(), QCryptographicHash::Sha256)
             .toHex().left(24));
-    const QString directory = QDir::homePath() + QStringLiteral("/.gravitino/drafts");
+    const QString directory = qEnvironmentVariable("GRAVITINO_DRAFTS_DIR", QDir::homePath() + QStringLiteral("/.gravitino/drafts"));
     return directory + QLatin1Char('/') + base + QStringLiteral(".draft.json");
 }
 
@@ -4180,6 +4353,8 @@ void TransitionEditorWindow::writeDraft()
                 QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs));
     root.insert(QStringLiteral("transition_yaml"),
                 transitionSerialize(document_->file()));
+    root.insert("editor_audio", QJsonObject{{"outgoing", outgoing_ ? outgoing_->filePath : QString()},
+                                           {"incoming", incoming_ ? incoming_->filePath : QString()}});
     QSaveFile file(path);
     if (!file.open(QIODevice::WriteOnly) ||
         file.write(QJsonDocument(root).toJson(QJsonDocument::Indented)) < 0 ||
@@ -4199,8 +4374,8 @@ bool TransitionEditorWindow::maybeResolveDraft(GvtFile& file)
     if (base.isEmpty()) base = QString::fromLatin1(
         QCryptographicHash::hash(sourcePath_.toUtf8(), QCryptographicHash::Sha256)
             .toHex().left(24));
-    const QString path = QDir::homePath() +
-        QStringLiteral("/.gravitino/drafts/") + base +
+    const QString path = qEnvironmentVariable("GRAVITINO_DRAFTS_DIR", QDir::homePath() +
+        QStringLiteral("/.gravitino/drafts")) + '/' + base +
         QStringLiteral(".draft.json");
     QFile draft(path);
     if (!draft.open(QIODevice::ReadOnly)) return false;
@@ -4230,13 +4405,26 @@ bool TransitionEditorWindow::maybeResolveDraft(GvtFile& file)
         object.value(QStringLiteral("source_sha256"))
             .toString().toLatin1());
     if (!draftSourceHash.isEmpty()) sourceHash_ = draftSourceHash;
+    const auto choices = object.value("editor_audio").toObject();
+    for (bool outgoing : {true, false}) {
+        const auto path = choices.value(outgoing ? "outgoing" : "incoming").toString();
+        for (int row = 0; library_ && row < library_->trackCount(); ++row) {
+            const auto track = library_->trackAt(row);
+            if (!track || track->filePath != path) continue;
+            const auto& ref = outgoing ? recovered.from : recovered.to;
+            if (transitionTrackMatchReliable(recovered, ref, *track) ||
+                (store_ && sameEndpointProfile(ref, outgoing ? file.from : file.to) &&
+                 store_->matchesEndpoint(file, outgoing, *track)))
+                rememberEditorAudio(recovered, outgoing, track);
+        }
+    }
     file = std::move(recovered);
     return true;
 }
 
 bool TransitionEditorWindow::maybeRecoverUnsavedDraft()
 {
-    QDir directory(QDir::homePath() + QStringLiteral("/.gravitino/drafts"));
+    QDir directory(qEnvironmentVariable("GRAVITINO_DRAFTS_DIR", QDir::homePath() + QStringLiteral("/.gravitino/drafts")));
     const QFileInfoList drafts = directory.entryInfoList(
         {QStringLiteral("*.draft.json")}, QDir::Files,
         QDir::Time | QDir::Reversed);
@@ -4328,6 +4516,7 @@ void TransitionEditorWindow::refreshSavedTransition(bool explicitReload)
     sourceHash_ = diskHash;
     requiresSaveAs_ = false;
     originalName_ = updated.name;
+    sourceId_ = updated.id;
     selectedEvent_ = -1;
     outgoing_ = resolveTrack(updated, true);
     incoming_ = resolveTrack(updated, false);
@@ -4356,6 +4545,7 @@ bool TransitionEditorWindow::persist(bool forceSaveAs)
         return false;
     }
     GvtFile output = document_->file();
+    const auto auditionOutgoing = outgoing_, auditionIncoming = incoming_;
     QString error;
     QString savedPath;
 
@@ -4458,10 +4648,36 @@ bool TransitionEditorWindow::persist(bool forceSaveAs)
         output.sourceFormat = TransitionSourceFormat::PortableYaml;
     }
     sourcePath_ = savedPath;
+    sourceId_ = output.id;
     sourceHash_ = fileHash(savedPath);
     isNew_ = false;
     requiresSaveAs_ = false;
     originalName_ = output.name;
+    rememberEditorAudio(output, true, auditionOutgoing);
+    rememberEditorAudio(output, false, auditionIncoming);
+    QString preferenceWarning;
+    if (saveCopy && library_) {
+        // A new UUID must not inherit the source transition's endpoint bindings.
+        // Record only the actual registered assets used to audition this copy,
+        // so reopening it uses the same compatible encodes as the editor.
+        auto* catalog = library_->songCatalog();
+        if (catalog->validateRelocation({}, &preferenceWarning)) {
+            for (bool outgoing : {true, false}) {
+                const auto track = outgoing ? auditionOutgoing : auditionIncoming;
+                if (!track) continue;
+                const auto song = catalog->songIdForAsset(track->filePath);
+                if (!song.isEmpty() && !catalog->confirmEndpointBinding(output.id, outgoing, song, &preferenceWarning)) break;
+            }
+            if (preferenceWarning.isEmpty()) {
+                const auto available = [&](const TrackDataPtr& track) {
+                    return track && !catalog->songIdForAsset(track->filePath).isEmpty() && QFileInfo(track->filePath).isReadable()
+                        ? track->filePath : QString();
+                };
+                catalog->setPreferredAssets(output.id, available(auditionOutgoing), available(auditionIncoming), &preferenceWarning);
+            }
+        }
+        library_->rebuildTransitionGraph(*store_);
+    }
     document_->reset(output);
     outgoing_ = resolveTrack(output, true);
     incoming_ = resolveTrack(output, false);
@@ -4471,6 +4687,9 @@ bool TransitionEditorWindow::persist(bool forceSaveAs)
     emit transitionSaved(savedPath);
     emit statusMessage(tr("Saved transition “%1”").arg(output.name), 4000);
     statusBar()->showMessage(tr("Saved %1").arg(savedPath), 5000);
+    if (!preferenceWarning.isEmpty()) QMessageBox::warning(this, tr("Transition saved; audio preference not saved"),
+        tr("The new transition file was saved, but its local audio choices could not be fully remembered:\n%1")
+            .arg(preferenceWarning));
     return true;
 }
 

@@ -6,6 +6,50 @@
 
 ## Current state (update the date/line when you change things)
 
+### 2026-10-15 — Editor audio selectors and reusable song variants
+
+First checkpointed all accumulated software work as `87a760f` after rebuilding
+and passing the then-current 52 CTests. No push requested/performed. User music,
+transition files and tmp/ were not included.
+
+The editor now exposes **OUT / SAMPLE — Choose…** and **IN — Choose…** above
+the timeline. The searchable chooser distinguishes compatible encodes (local
+editor choice only; no recipe/default changes) from different-song/entry reuse
+(undoable variant, new UUID, forced Save As). Filenames and full-path tooltips
+distinguish duplicate titles. Unready selections can be prioritized for analysis.
+Pending fields must be applied/discarded first; cancel makes no changes.
+
+`TransitionRetarget` shifts only the chosen side's canonical source coordinates,
+including temporary cues/loops and outgoing tone/sustain regions, and rescales
+native tempo ratios to preserve playback BPM. Timeline/note timing, non-tempo
+values, semantic IDs, unknown data and the other endpoint remain intact. Unsupported
+ratios fail validation rather than clipping. Different songs are never declared
+equivalent; users must review musical phrasing and sample boundaries. Legacy
+recipes must first be saved as portable copies.
+
+Selected audio feeds the waveforms, outgoing sampler and unchanged preview engine;
+switching stops preview safely, invalidates affected stems and never loads live
+decks. Session choices survive edits and Undo/Redo. A saved new copy receives
+local bindings/defaults for exactly the auditioned registered assets, without
+altering the original transition's binding/preferences. Drafts retain the source
+UUID as their lookup key across variant identity changes and save local audio
+choices; ready, validated choices are restored on recovery. Tests can isolate
+drafts with `GRAVITINO_DRAFTS_DIR`.
+
+Verification: full build, all 53 CTests (including native accessibility), isolated
+selftest and diff check. New tests cover retargeted coordinates/BPM, preserved
+actions/notes/unknowns, unsupported input rejection, duplicate titles, compatibility
+filtering, Cancel, Undo/Redo, recovery, Save As/default persistence and untouched
+original recipe/cues/catalog before explicit save. Real preview-ring samples are
+compared with a separate playback graph using both chosen assets plus tone play.
+Compact editor/chooser screenshots checked at `/tmp/gravitino-editor-audio-selectors.png`
+and `/tmp/gravitino-editor-song-chooser.png`; selftest output is isolated under
+`/tmp/gravitino-editor-audio-selftest.vVKxWa`.
+
+No actual transition, song, grid, cue or catalog preference was changed. No app
+restart requested/performed: the existing running process still has the prior
+build, and its editor/preview may be open. Do not interrupt it without checking.
+
 ### 2026-10-15 — Alternate-file suggestions and local default audio
 
 Read-only inspection confirmed `legit price tag -> umbrella` has two correctly
