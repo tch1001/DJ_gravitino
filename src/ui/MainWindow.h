@@ -1,5 +1,7 @@
 #pragma once
 #include <QList>
+#include <QHash>
+#include <QPointer>
 #include <QMainWindow>
 #include <QStringList>
 #include "../audio/AudioEngine.h"
@@ -30,6 +32,7 @@ class LibraryWidget;
 class TransitionPanel;
 class TransitionEditorWindow;
 class SetRenderWindow;
+class SetPlannerWindow;
 class AppControl;
 class LiveSetSession;
 class PickupFuzzOverlay;
@@ -87,6 +90,7 @@ private:
     friend class AppControl;
     AppControl* localControl_=nullptr;
     SetRenderWindow* ensureSetPlanner();
+    SetPlannerWindow* ensureGraphPlanner();
     ControlBus* bus_;
     AudioEngine* engine_;
     TrackLibrary* library_;
@@ -105,6 +109,7 @@ private:
     TransitionPanel* transitionPanel_ = nullptr;
     TransitionEditorWindow* transitionEditor_ = nullptr;
     SetRenderWindow* setRenderWindow_ = nullptr;
+    SetPlannerWindow* graphPlanner_ = nullptr;
     LiveSetSession* liveSet_ = nullptr;
     QStackedWidget* deckWorkspaces_ = nullptr;
     QComboBox* deckWorkspace_ = nullptr;
@@ -112,6 +117,13 @@ private:
     LibraryWidget* liveLibrary_ = nullptr;
     DetailWaveformView* liveWave_ = nullptr;
     DeckWidget* visibleDeck(int i) const;
+    struct HeldKeyboardPad {
+        QPointer<DeckWidget> widget;
+        int pad;
+        quint32 scanCode, virtualKey;
+    };
+    QHash<int, HeldKeyboardPad> heldKeyboardPads_;
+    void releaseKeyboardPads();
     MixerWidget* liveMixer_ = nullptr;
     void selectWorkspace(bool live);
     void refreshLiveTransitionMarkers();
@@ -125,6 +137,10 @@ private:
     QCheckBox* showHardwareCheck_ = nullptr;
     QPushButton* getHardwareStateBtn_ = nullptr;
     QCheckBox* freezeHardwareCheck_ = nullptr;
+    QLabel* liveHardwareSyncLabel_ = nullptr;
+    QCheckBox* liveShowHardwareCheck_ = nullptr;
+    QPushButton* liveGetHardwareStateBtn_ = nullptr;
+    QCheckBox* liveFreezeHardwareCheck_ = nullptr;
     QMenu* audioOutputMenu_ = nullptr;
     QActionGroup* audioOutputGroup_ = nullptr;
 

@@ -118,7 +118,8 @@ python3 tools/gravitinoctl.py app.quit '{"stop_playback":true,"stop_recording":t
 
 Quit acknowledges before scheduling shutdown. It refuses to quit during an
 export, transition recording, or while the transition editor is visible, to
-avoid losing edits. Active playback and master recording require their explicit
+avoid losing edits. An unsaved Set Planner graph also prevents IPC quit (save
+it first, or quit interactively and answer its save prompt). Active playback and master recording require their explicit
 stop flags. Quit does not save the planner automatically. There are no recipe,
 grid, permanent cue/loop editing, file deletion, or arbitrary code commands.
 

@@ -2,6 +2,7 @@
 #include "IpcTestClient.h"
 #include "ui/MainWindow.h"
 #include "ui/SetRenderWindow.h"
+#include "ui/SetPlannerWindow.h"
 #include "ui/TransitionEditor.h"
 #include "transitions/LiveSetSession.h"
 #include "audio/MasterRecorder.h"
@@ -51,6 +52,17 @@ int main(int argc,char** argv) {
     CHECK(call("queue.get")["result"].toObject()["entries"].toArray().isEmpty());
     auto* planner=window.findChild<gvt::SetRenderWindow*>(); CHECK(planner); CHECK(!planner->isVisible()); planner->setRequest(request);
     auto* live=window.findChild<gvt::LiveSetSession*>(); CHECK(live);
+    auto* graphButton=window.findChild<QPushButton*>("setPlannerButton");CHECK(graphButton);
+    if(graphButton){
+        graphButton->click();app.processEvents();
+        auto* graph=window.findChild<gvt::SetPlannerWindow*>();CHECK(graph);
+        if(graph){
+            CHECK(graph->addTransition(request.transitions[0],&error));
+            CHECK(call("app.quit")["error"].toObject()["message"].toString().contains("Set Planner"));
+            CHECK(graph->saveTo(dir.filePath("show.setplan.json"),&error));
+            graph->close();
+        }
+    }
     auto* queueButton=window.findChild<QPushButton*>("setRenderButton"); CHECK(queueButton);
     if(queueButton) {
         queueButton->click(); app.processEvents(); CHECK(planner->isVisible());

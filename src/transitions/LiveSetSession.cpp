@@ -11,6 +11,16 @@
 #include <cmath>
 
 namespace gvt {
+SetRenderPlan planLiveSet(const SetRenderRequest& request){
+    if(!request.transitions.empty())return planTransitionSet(request);
+    SetRenderPlan plan;
+    if(request.assetPaths.size()==1 && !request.assetPaths.front().isEmpty())
+        for(const auto& t:request.assets)if(t && t->filePath==request.assetPaths.front() && QFileInfo::exists(t->filePath)){
+            if(!std::isfinite(t->bpm)||t->bpm<=0||!std::isfinite(t->durationSec)||t->durationSec<=0)break;
+            plan.tracks={t};plan.estimatedSeconds=t->durationSec;return plan;
+        }
+    plan.errors<<"Choose one compatible local song or a route of transitions.";return plan;
+}
 namespace {
 // One rendered sample can advance several source samples at a high tempo or
 // during a jog nudge. Keep the crossing latched through that tiny overshoot.
@@ -18,8 +28,8 @@ constexpr double kEntryTolerance=8.0/kSampleRate;
 // Only the chosen suffix must be ready; missing stems in earlier songs do not
 // prevent starting later in the planner.
 SetRenderPlan livePlan(const SetRenderRequest& request,size_t row) {
-    auto full=planTransitionSet(request);
-    if(full.valid() || row==0) return full;
+    auto full=planLiveSet(request);
+    if((full.errors.isEmpty()&&!full.tracks.empty()) || row==0) return full;
     if(row>=request.transitions.size()) {
         if(!full.tracks.empty() && full.tracks.back() && full.tracks.back()->bpm>0) full.errors.clear();
         return full;
@@ -50,7 +60,7 @@ LiveSetSession::LiveSetSession(AudioEngine* output,QObject* parent)
             if(pendingStart_) {
                 auto request=pendingRequest_; const int row=pendingRow_; const bool transition=pendingTransition_, incoming=pendingIncoming_;
                 pendingStart_=false; QString error;
-                if(!startAt(request,row,transition,&error,incoming)) fail(error);
+                if(!startAt(request,row,transition,&error,incoming,pendingFadeInSeconds_,pendingSilent_)) fail(error);
             }
             return;
         }
@@ -68,15 +78,19 @@ LiveSetSession::LiveSetSession(AudioEngine* output,QObject* parent)
             for(auto id:{ControlId::Trim,ControlId::EqLow,ControlId::EqMid,ControlId::EqHigh,ControlId::Filter})
                 liveBus_.dispatch({outgoing_,id,.5},Origin::System);
             liveBus_.dispatch({outgoing_,ControlId::FxOn,0},Origin::System);
-            liveBus_.dispatch({outgoing_,ControlId::Fader,1},Origin::System);
+            liveBus_.dispatch({outgoing_,ControlId::Fader,silentStart_?0.:1.},Origin::System);
             liveBus_.dispatch({outgoing_,ControlId::Tempo,edge_<request_.transitions.size() ? request_.transitions[edge_].masterBpm/deck.track()->bpm : 1.0},Origin::System);
             liveBus_.dispatch({outgoing_,ControlId::Play,1},Origin::System);
             if(restartLoading_) {
+                fadeInTotalFrames_=3*kSampleRate;
                 fadeInFrames_=3*kSampleRate;
                 // The separated fade has now reached the new outgoing song.
                 // Consume this join before choosing the phase, otherwise it
                 // stays in FadeTail and never arms this song's transition.
                 plan_.restartBefore[edge_]=false;
+            }else if(startingFadeInSeconds_>0){
+                fadeInTotalFrames_=uint64_t(startingFadeInSeconds_*kSampleRate);
+                fadeInFrames_=fadeInTotalFrames_.load();
             }
             sourceEndSeconds_=deck.track()->durationSec;
             soloStartSeconds_=deck.positionSec(); soloStartBpm_=deck.effectiveBpm();
@@ -98,6 +112,13 @@ LiveSetSession::LiveSetSession(AudioEngine* output,QObject* parent)
     });
     connect(&liveBus_,&ControlBus::eventDispatched,this,[this](const ControlEvent& event,Origin origin) {
         if(origin!=Origin::Ui && origin!=Origin::Midi) return;
+        if(silentStart_ && event.deck==outgoing_ && event.id==ControlId::Fader && event.value>0){
+            silentStart_=false;
+            // Seeking may already have entered manual mode. Re-arm only a
+            // fresh forward crossing; a skipped entry never fires on unmute.
+            if(!automatic())armEntry(currentTransition()!=nullptr);
+            emit changed();
+        }
         if(event.id==ControlId::Play && event.value>.5 && !running_) takeControl();
         else if(event.id==ControlId::Play && event.value>.5 && paused_) pause(false);
         else if(running_ && automatic() && event.id!=ControlId::HeadphoneCue && event.id!=ControlId::HeadphoneMix && event.id!=ControlId::MasterCue) takeControl();
@@ -118,19 +139,22 @@ bool LiveSetSession::validateRecipes(const SetRenderRequest& request,QString* er
     }
     return true;
 }
-bool LiveSetSession::start(const SetRenderRequest& request,QString* error) {
-    return startAt(request,0,false,error);
+bool LiveSetSession::start(const SetRenderRequest& request,QString* error,double fadeInSeconds,bool silent) {
+    return startAt(request,0,false,error,false,fadeInSeconds,silent);
 }
-bool LiveSetSession::startAt(const SetRenderRequest& request,int row,bool transition,QString* error,bool incoming) {
+bool LiveSetSession::startAt(const SetRenderRequest& request,int row,bool transition,QString* error,bool incoming,double fadeInSeconds,bool silent) {
     if(running_) { if(error) *error=tr("Stop the current queue first."); return false; }
+    if(!std::isfinite(fadeInSeconds)||fadeInSeconds<0||fadeInSeconds>30){if(error)*error=tr("Choose a fade duration from 0 to 30 seconds.");return false;}
     if(decoderActive_) {
         pendingRequest_=request; pendingRow_=row; pendingTransition_=transition; pendingIncoming_=incoming; pendingStart_=true;
+        pendingFadeInSeconds_=fadeInSeconds;
+        pendingSilent_=silent;
         resultMessage_=tr("Loading selection…"); emit changed(); return true;
     }
-    if(row<0 || row>int(request.transitions.size()) || (incoming && row==int(request.transitions.size())) || request.transitions.empty()) { if(error) *error=tr("Choose a song or transition."); return false; }
+    if(row<0 || row>int(request.transitions.size()) || (incoming && row==int(request.transitions.size())) || (transition&&request.transitions.empty())) { if(error) *error=tr("Choose a song or transition."); return false; }
     const size_t firstEdge=size_t(row)+(incoming ? 1 : 0);
     auto plan=livePlan(request,firstEdge);
-    if(!plan.valid()) { if(error) *error=plan.errors.join('\n'); return false; }
+    if(!plan.errors.isEmpty()||plan.tracks.empty()) { if(error) *error=plan.errors.join('\n'); return false; }
     auto remaining=request;
     remaining.transitions.erase(remaining.transitions.begin(),remaining.transitions.begin()+firstEdge);
     if(!validateRecipes(remaining,error)) return false;
@@ -139,12 +163,14 @@ bool LiveSetSession::startAt(const SetRenderRequest& request,int row,bool transi
     livePlayer_.abort();
     liveBus_.dispatch({kNoDeck,ControlId::Crossfader,.5},Origin::System);
     for(int deck=0;deck<2;++deck) liveBus_.dispatch({deck,ControlId::Stop,1},Origin::System);
-    request_=request; plan_=std::move(plan); acceptedTransitions_=int(request.transitions.size());
+    if(silent)for(int deck=0;deck<2;++deck)liveBus_.dispatch({deck,ControlId::Fader,0},Origin::System);
+    request_=request; plan_=std::move(plan); acceptedTransitions_=int(request.transitions.size()); ++scheduleRevision_;
     performedFades_.assign(request.transitions.size(),false);
     edge_=firstEdge; startTransition_=transition;
-    initialTrackIndex_=incoming ? plan_.incomingTracks[size_t(row)] : edge_==request.transitions.size() ? plan_.incomingTracks.back() : plan_.outgoingTracks[edge_];
+    initialTrackIndex_=request.transitions.empty()?0:incoming ? plan_.incomingTracks[size_t(row)] : edge_==request.transitions.size() ? plan_.incomingTracks.back() : plan_.outgoingTracks[edge_];
     if(edge_<plan_.restartBefore.size()) plan_.restartBefore[edge_]=initialTrackIndex_!=plan_.outgoingTracks[edge_]; outgoing_=0; audioOutgoing_=0; playedFrames_=0; transitionBeat_=0; fadeInFrames_=0;
     paused_=false; running_=true; resultMessage_.clear(); fadeReason_.clear(); phase_=Phase::Loading;
+    silentStart_=silent;startingFadeInSeconds_=silent?0:fadeInSeconds;fadeOutFrames_=0;fadeOutComplete_=false;
     ++revision_; requestLoad(false); timer_.start(); emit routingChanged(true); emit changed(); emit diagnosticEvent("queue_started"); return true;
 }
 int LiveSetSession::lockedTransitions() const {
@@ -154,8 +180,13 @@ bool LiveSetSession::fadesBefore(int row) const {
     return row>=0 && size_t(row)<plan_.restartBefore.size() &&
         (plan_.restartBefore[size_t(row)] || performedFades_[size_t(row)]);
 }
-bool LiveSetSession::updateUpcoming(const SetRenderRequest& update,QString* error) {
+bool LiveSetSession::updateUpcoming(const SetRenderRequest& update,QString* error,bool requireSeamless) {
     if(!running_) { if(error) *error=tr("The live queue is stopped."); return false; }
+    if(fadeOutFrames_>0||fadeOutComplete_){if(error)*error=tr("Wait for the fade-out to finish before changing the live route.");return false;}
+    if(update.transitions.empty()){
+        const auto track=liveEngine_.deck(outgoing_).track();
+        if(!track||update.assetPaths!=QStringList{track->filePath}){if(error)*error=tr("Keep the playing song unchanged.");return false;}
+    }
     const int locked=lockedTransitions();
     if(int(update.transitions.size())<locked || update.keyLock!=request_.keyLock) {
         if(error) *error=tr("Keep the playing/completed entries and live key-lock setting unchanged."); return false;
@@ -164,7 +195,7 @@ bool LiveSetSession::updateUpcoming(const SetRenderRequest& update,QString* erro
         if(error) *error=tr("The playing or completed transition cannot be changed or reordered."); return false;
     }
     auto candidate=livePlan(update,std::min(edge_,update.transitions.size()));
-    if(!candidate.valid()) { if(error) *error=candidate.errors.join('\n'); return false; }
+    if(!candidate.errors.isEmpty()||candidate.tracks.empty()) { if(error) *error=candidate.errors.join('\n'); return false; }
     if(!validateRecipes(update,error)) return false;
     // Planning describes the entire set from its beginning. For an unchanged
     // current entry, retain whether its fade join has already been consumed.
@@ -185,13 +216,20 @@ bool LiveSetSession::updateUpcoming(const SetRenderRequest& update,QString* erro
     if(edge_<update.transitions.size() && phase_.load()!=Phase::Transition && phase_.load()!=Phase::Loading) {
         const auto& track=liveEngine_.deck(outgoing_).track();
         const auto& next=*candidate.tracks[candidate.outgoingTracks[edge_]];
-        if(track && (track->filePath!=next.filePath || transitionSecAtBeat(update.transitions[edge_],*track,update.transitions[edge_].anchorFromBeat)<liveEngine_.deck(outgoing_).positionSec()))
+        if(track && (track->filePath!=next.filePath || transitionSecAtBeat(update.transitions[edge_],*track,update.transitions[edge_].anchorFromBeat)<liveEngine_.deck(outgoing_).positionSec()+(requireSeamless?.05:0)))
             candidate.restartBefore[edge_]=true;
+    }
+    // Graph preflight may be followed by slow file/catalog validation while
+    // the audio thread keeps advancing. Recheck seamlessness at the commit
+    // boundary, not only in the planner, before touching the accepted queue.
+    if(requireSeamless && std::any_of(candidate.restartBefore.begin()+std::min(edge_,candidate.restartBefore.size()),candidate.restartBefore.end(),[](bool restart){return restart;})) {
+        if(error) *error=tr("Too late or incompatible to arm this branch without restarting a song. Live playback is unchanged.");
+        return false;
     }
     performedFades_.resize(update.transitions.size(),false);
     for(size_t i=size_t(locked);i<performedFades_.size();++i)
         if(i!=edge_ || !sameEntry) performedFades_[i]=false;
-    request_=update; plan_=std::move(candidate); acceptedTransitions_=int(update.transitions.size());
+    request_=update; plan_=std::move(candidate); acceptedTransitions_=int(update.transitions.size()); ++scheduleRevision_;
     if(phase_.load()!=Phase::Transition) { armEntry(false); ++revision_; nextReady_=false; }
     if(phase_.load()!=Phase::Loading && phase_.load()!=Phase::Transition && phase_.load()!=Phase::Manual) beginSolo();
     if(phase_.load()==Phase::Manual) armEntry(currentTransition()!=nullptr);
@@ -233,17 +271,29 @@ void LiveSetSession::requestLoad(bool restart) {
             }
             return true;
         };
-        if(edge==request.transitions.size()) { decode(plan.incomingTracks.back(),outgoing); return result; }
+        if(edge==request.transitions.size()) { decode(initialIndex,outgoing); return result; }
         if(initial && !decode(initialIndex,outgoing)) return result;
         decode(plan.incomingTracks[edge],1-outgoing); return result;
     }));
 }
 void LiveSetSession::tick() {
     if(!running_) { emit changed(); return; }
+    if(fadeOutComplete_.load()){stop();return;}
     auto phase=phase_.load();
     auto& deck=liveEngine_.deck(outgoing_); const auto track=deck.track();
     if(phase==Phase::Loading) { if(!decoderActive_ && !nextReady_) requestLoad(restartLoading_); emit changed(); return; }
     if(paused_ || !track) { emit changed(); return; }
+    if(fadeOutFrames_>0){
+        if(phase==Phase::Transition)transitionPlayerAdvanceToBeat(&livePlayer_,transitionBeat_.load());
+        emit changed();return;
+    }
+    if(silentStart_){
+        // A silent seek must not reach an authored transition and raise the
+        // incoming fader before the DJ deliberately opens the starting one.
+        if(deck.positionSec()>=track->durationSec-1.0/kSampleRate)stop();
+        else emit changed();
+        return;
+    }
     if(phase==Phase::Transition) {
         const double beat=transitionBeat_.load();
         transitionPlayerAdvanceToBeat(&livePlayer_,beat);
@@ -286,7 +336,7 @@ void LiveSetSession::tick() {
 }
 void LiveSetSession::armEntry(bool enabled) {
     entryEnabled_=false; entryCrossed_=false;
-    if(enabled && currentTransition()) {
+    if(enabled && !silentStart_ && currentTransition()) {
         const auto& file=request_.transitions[edge_];
         soloGateSeconds_=transitionSecAtBeat(file,*liveEngine_.deck(outgoing_).track(),file.anchorFromBeat);
         entryEnabled_=true;
@@ -349,13 +399,24 @@ void LiveSetSession::takeControl(bool keepQueuedTransition) {
     pendingStart_=false; startTransition_=false; buffering_=false; livePlayer_.abort();
     phase_=Phase::Manual; running_=true; paused_=keepPaused;
     armEntry(keepEntry);
-    fadeInFrames_=0; timer_.start(); emit transitionMarkersChanged(); emit changed(); emit diagnosticEvent("manual_takeover");
+    fadeInFrames_=0;fadeOutFrames_=0;fadeOutComplete_=false; timer_.start(); emit transitionMarkersChanged(); emit changed(); emit diagnosticEvent("manual_takeover");
 }
 void LiveSetSession::fail(const QString& error) { stop(); resultMessage_=error; emit changed(); emit diagnosticEvent("error"); }
 void LiveSetSession::pause(bool paused) { paused_=paused; emit changed(); emit diagnosticEvent(paused ? "paused" : "resumed"); }
+void LiveSetSession::fadeOut(double seconds){
+    if(!running_)return;
+    if(!std::isfinite(seconds))return;
+    if(seconds<=0||paused_||silentStart_||phase_.load()==Phase::Loading){stop();return;}
+    if(fadeOutFrames_>0)return;
+    armEntry(false);fadeOutComplete_=false;
+    fadeOutTotalFrames_=std::max(uint64_t(1),uint64_t(std::min(seconds,30.0)*kSampleRate));fadeOutFrames_=fadeOutTotalFrames_.load();
+    emit changed();emit diagnosticEvent("fade_out_started");
+}
 void LiveSetSession::stop() {
     paused_=true; running_=false; pendingStart_=false; armEntry(false); ++revision_; livePlayer_.abort(); phase_=Phase::Stopped;
     for(int deck=0;deck<2;++deck) liveBus_.dispatch({deck,ControlId::Stop,1},Origin::System);
+    fadeInFrames_=0;fadeOutFrames_=0;fadeOutComplete_=false;
+    silentStart_=false;
     resultMessage_=tr("Queue stopped"); emit transitionMarkersChanged(); emit changed();
     emit diagnosticEvent("stopped");
 }
@@ -380,9 +441,9 @@ QJsonObject LiveSetSession::diagnosticState() const {
         {"entry_seconds",soloGateSeconds_.load()},{"entry_enabled",entryEnabled_.load()},
         {"entry_crossed",entryCrossed_.load()},{"incoming_ready",nextReady_},
         {"decoder_active",decoderActive_},{"revision",qint64(revision_)},
-        {"buffering",buffering_.load()},{"transition_beat",transitionBeat_.load()},
+        {"buffering",buffering_.load()},{"transition_beat",transitionBeat_.load()},{"silent_start",silentStart_},
         {"transition_id",file ? file->id : QString()},{"transition_path",file ? file->filePath : QString()},
-        {"fade_reason",fadeReason_},{"fade_in_frames",qint64(fadeInFrames_.load())},
+        {"fade_reason",fadeReason_},{"fade_in_frames",qint64(fadeInFrames_.load())},{"fade_out_frames",qint64(fadeOutFrames_.load())},
         {"planned_fade",edge_<plan_.restartBefore.size() && plan_.restartBefore[edge_]},
         {"performed_fade",edge_<performedFades_.size() && performedFades_[edge_]},
         {"locked_transitions",lockedTransitions()},{"status",status()},{"entry_status",transitionStatus()}};
@@ -418,13 +479,13 @@ QString LiveSetSession::status() const {
     }
     const auto track=const_cast<AudioEngine&>(liveEngine_).deck(outgoing_).track();
     if(playing.isEmpty() && track) playing << track->title;
-    return (phase_.load()==Phase::Manual ? tr("MANUAL · ") : QString())+(paused_ ? tr("PAUSED · ") : QString())+
+    return (silentStart_?tr("SILENT · raise the channel fader when ready · "):QString())+(fadeOutFrames_>0?tr("FADING OUT · "):QString())+(phase_.load()==Phase::Manual ? tr("MANUAL · ") : QString())+(paused_ ? tr("PAUSED · ") : QString())+
         (playing.isEmpty() ? tr("Live queue") : playing.join(" + "));
 }
 void LiveSetSession::read(float* out,int frames) noexcept {
     std::fill_n(out,frames*2,0.0f);
     const auto phase=phase_.load();
-    if(paused_ || phase==Phase::Loading || phase==Phase::Stopped) return;
+    if(paused_ || phase==Phase::Loading || phase==Phase::Stopped || fadeOutComplete_) return;
     const int outgoing=audioOutgoing_.load();
     auto& deck=liveEngine_.deck(outgoing);
     const double bpm=deck.effectiveBpm();
@@ -447,13 +508,17 @@ void LiveSetSession::read(float* out,int frames) noexcept {
     if(phase==Phase::Transition)
         transitionBeat_.fetch_add(frames/double(kSampleRate)*bpm/60);
     const auto fadeIn=fadeInFrames_.load();
+    const auto fadeOut=fadeOutFrames_.load();
+    const auto fadeInTotal=std::max(uint64_t(1),fadeInTotalFrames_.load()),fadeOutTotal=std::max(uint64_t(1),fadeOutTotalFrames_.load());
     for(int frame=0;frame<frames;++frame) {
         double gain=1;
         if(phase==Phase::FadeTail) gain*=std::clamp((remaining-frame/double(kSampleRate))/3.0,0.0,1.0);
-        if(fadeIn>uint64_t(frame)) gain*=1.0-double(fadeIn-frame)/(3*kSampleRate);
+        if(fadeIn>uint64_t(frame)) gain*=1.0-double(fadeIn-frame)/fadeInTotal;
+        if(fadeOut>0)gain*=frame<int64_t(fadeOut)?double(fadeOut-frame)/fadeOutTotal:0;
         out[frame*2]*=gain; out[frame*2+1]*=gain;
     }
     if(fadeIn>0) fadeInFrames_=fadeIn>uint64_t(frames) ? fadeIn-frames : 0;
+    if(fadeOut>0){fadeOutFrames_=fadeOut>uint64_t(frames)?fadeOut-frames:0;if(fadeOutFrames_==0)fadeOutComplete_=true;}
     playedFrames_.fetch_add(frames);
 }
 }

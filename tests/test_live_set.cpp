@@ -71,6 +71,96 @@ void preparation_and_editor_audio_never_reach_the_live_program() {
     engine.releaseExclusivePreview(&preview);
     CHECK(engine.releaseLiveProgram(&program,&error));
 }
+void explicit_song_starts_and_output_fades(const SetRenderRequest& context){
+    ControlBus busA,busB;AudioEngine outputA(&busA),outputB(&busB);
+    detail::AudioDeviceTestAccess::setOfflineHeadphones(outputA,true);detail::AudioDeviceTestAccess::setOfflineHeadphones(outputB,true);
+    LiveSetSession reference(&outputA),faded(&outputB);auto song=context;song.transitions.clear();song.assetPaths={context.assets.back()->filePath};
+    QString error;CHECK(reference.start(song,&error));CHECK(faded.start(song,&error,.1));
+    QElapsedTimer timeout;timeout.start();
+    while((reference.diagnosticState()["phase"]!="final"||faded.diagnosticState()["phase"]!="final")&&timeout.elapsed()<7000){QCoreApplication::processEvents();QThread::msleep(1);}
+    CHECK(reference.diagnosticState()["phase"]=="final");CHECK(faded.diagnosticState()["phase"]=="final");
+    CHECK(faded.currentTransition()==nullptr);CHECK(faded.acceptedTransitions()==0);
+    float a[1024],b[1024];constexpr int total=4800;
+    for(int offset=0;offset<total+512;offset+=512){
+        reference.read(a,512);faded.read(b,512);
+        for(int frame=0;frame<512;++frame){const double gain=std::min(1.,double(offset+frame)/total);
+            CHECK(std::abs(b[frame*2]-a[frame*2]*gain)<1e-5);CHECK(std::abs(b[frame*2+1]-a[frame*2+1]*gain)<1e-5);}
+    }
+    CHECK(faded.diagnosticState()["fade_in_frames"].toInteger()==0);
+    faded.fadeOut(.1);
+    const auto revision=faded.scheduleRevision();CHECK(!faded.updateUpcoming(context,&error,true));
+    CHECK(error.contains("fade-out"));CHECK(faded.scheduleRevision()==revision);error.clear();
+    for(int offset=0;offset<total+512;offset+=512){
+        reference.read(a,512);faded.read(b,512);
+        for(int frame=0;frame<512;++frame){const double gain=std::max(0.,1.-double(offset+frame)/total);
+            CHECK(std::abs(b[frame*2]-a[frame*2]*gain)<1e-5);CHECK(std::abs(b[frame*2+1]-a[frame*2+1]*gain)<1e-5);}
+        if(offset==0){const auto remaining=faded.diagnosticState()["fade_out_frames"].toInteger();faded.fadeOut(.1);CHECK(faded.diagnosticState()["fade_out_frames"].toInteger()==remaining);}
+    }
+    faded.read(b,512);for(float sample:b)CHECK(sample==0);
+    timeout.restart();while(faded.running()&&timeout.elapsed()<1000){QCoreApplication::processEvents();QThread::msleep(1);}
+    CHECK(!faded.running());CHECK(faded.protectedRouting());CHECK(!faded.liveEngine()->deck(0).playing.load());
+    reference.stop();
+    CHECK(faded.start(song,&error));
+    timeout.restart();while(faded.diagnosticState()["phase"]!="final"&&timeout.elapsed()<7000){QCoreApplication::processEvents();QThread::msleep(1);}
+    faded.pause(true);faded.fadeOut(.1);CHECK(!faded.running());
+    // A fade during authored automation must not stall at the entry marker or
+    // advance into another queued transition while the output reaches silence.
+    CHECK(reference.start(context,&error));timeout.restart();
+    while(reference.diagnosticState()["phase"]!="transition"&&timeout.elapsed()<7000){outputA.renderOffline(a,512);QCoreApplication::processEvents();QThread::msleep(1);}
+    CHECK(reference.diagnosticState()["phase"]=="transition");reference.fadeOut(.1);timeout.restart();
+    while(reference.running()&&timeout.elapsed()<1000){outputA.renderOffline(a,512);QCoreApplication::processEvents();QThread::msleep(1);}
+    CHECK(!reference.running());CHECK(reference.protectedRouting());
+}
+
+void silent_starts_wait_for_the_channel_fader(const SetRenderRequest& request){
+    ControlBus bus;AudioEngine output(&bus);LiveSetSession session(&output);QString error;
+    float audio[1024];int transitions=0;
+    QObject::connect(&session,&LiveSetSession::diagnosticEvent,&session,[&](const QString& event){if(event=="transition_started")++transitions;});
+    const auto waitReady=[&]{
+        QElapsedTimer limit;limit.start();
+        while((!session.running()||session.decodePending()||session.diagnosticState()["phase"]=="loading")&&limit.elapsed()<7000){QCoreApplication::processEvents();QThread::msleep(1);}
+        CHECK(session.diagnosticState()["phase"]!="loading");CHECK(session.running());
+    };
+    const auto pump=[&](int blocks,bool silent){
+        bool quiet=true;
+        for(int i=0;i<blocks;++i){
+            session.read(audio,512);for(float sample:audio)quiet&=sample==0;
+            QCoreApplication::processEvents();QThread::msleep(1);
+        }
+        if(silent)CHECK(quiet);
+    };
+    CHECK(session.start(request,&error,0,true));waitReady();
+    auto& deck=session.liveEngine()->deck(0);
+    CHECK(deck.playing.load());CHECK(deck.fader.load()==0);CHECK(session.liveEngine()->deck(1).fader.load()==0);
+    CHECK(session.diagnosticState()["silent_start"].toBool());
+    CHECK(session.diagnosticState()["fade_in_frames"].toInteger()==0);
+    // Cross an authored entry while muted, then seek farther ahead. Neither
+    // operation may start the other song or open either channel fader.
+    pump(480,true);CHECK(deck.positionSec()>4);CHECK(transitions==0);
+    session.liveBus()->dispatch({0,ControlId::BeatJump,4},Origin::Ui);
+    CHECK(!session.automatic());CHECK(session.diagnosticState()["silent_start"].toBool());
+    session.liveBus()->dispatch({0,ControlId::HeadphoneCue,1},Origin::Ui);
+    pump(20,true);CHECK(transitions==0);CHECK(deck.fader.load()==0);
+    CHECK(!session.liveEngine()->deck(1).playing.load());
+    session.liveBus()->dispatch({0,ControlId::Fader,.4},Origin::Midi);
+    CHECK(!session.diagnosticState()["silent_start"].toBool());CHECK(deck.fader.load()==.4f);
+    pump(20,false);CHECK(std::any_of(std::begin(audio),std::end(audio),[](float sample){return std::abs(sample)>1e-5f;}));
+    CHECK(transitions==0);CHECK(deck.fader.load()==.4f); // no late entry on unmute
+    // The existing manual-rewind behavior still permits a fresh crossing.
+    session.liveBus()->dispatch({0,ControlId::BeatJump,-8},Origin::Ui);
+    pump(160,false);CHECK(transitions==1);
+    session.stop();CHECK(!session.diagnosticState()["silent_start"].toBool());
+    // A stopped decode can finish after another start was requested. Preserve
+    // the requested mode, including a silent one-song/leaf start.
+    auto song=request;song.transitions.clear();song.assetPaths={request.assets.back()->filePath};
+    for(bool silent:{false,true}){
+        CHECK(session.start(song,&error,0,!silent));session.stop();
+        CHECK(session.start(song,&error,0,silent));waitReady();
+        CHECK(session.diagnosticState()["phase"]=="final");
+        CHECK(session.diagnosticState()["silent_start"].toBool()==silent);
+        CHECK(deck.fader.load()==(silent?0.:1.));pump(2,silent);session.stop();
+    }
+}
 
 void shared_output_auditions_paused_live_without_doubling_or_recording_prep(const QString& root) {
     ControlBus bus; AudioEngine engine(&bus); Constant program(0),preview(.25f);
@@ -362,6 +452,8 @@ int main(int argc,char** argv) {
     qputenv("GRAVITINO_CACHE_DIR",dir.filePath("cache").toUtf8());
     qputenv("GRAVITINO_CATALOG_PATH",dir.filePath("catalog.json").toUtf8());
     const auto request=setFixtureRequest(dir.path()); CHECK(request.assets.size()==3);
+    explicit_song_starts_and_output_fades(request);
+    silent_starts_wait_for_the_channel_fader(request);
     preparation_and_editor_audio_never_reach_the_live_program();
     shared_output_auditions_paused_live_without_doubling_or_recording_prep(dir.path());
     stream_audio_matches_export_and_append_preserves_the_accepted_prefix(request,dir.path());

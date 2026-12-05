@@ -768,7 +768,9 @@ LibraryWidget::LibraryWidget(TrackLibrary* library, AudioEngine* engine,
 
     search_ = new QLineEdit;
     search_->setObjectName(QStringLiteral("librarySearchField"));
+    search_->setProperty("deckHotkeySearch", true);
     search_->setPlaceholderText(tr("Search title / artist…"));
+    search_->setToolTip(tr("Press Escape or click outside this search to use deck hotkeys. Your search stays in place."));
     search_->setClearButtonEnabled(true);
     topRow->addWidget(search_, 1);
 
@@ -781,10 +783,13 @@ LibraryWidget::LibraryWidget(TrackLibrary* library, AudioEngine* engine,
     setRenderBtn_ = new FitPushButton(tr("Live queue / Record set…"));
     setRenderBtn_->setObjectName(QStringLiteral("setRenderButton"));
     setRenderBtn_->setToolTip(tr("Choose transitions and export a full WAV offline"));
+    setPlannerBtn_ = new FitPushButton(tr("Set planner…"));
+    setPlannerBtn_->setObjectName(QStringLiteral("setPlannerButton"));
+    setPlannerBtn_->setToolTip(tr("Build a saved branching graph and play its default route live"));
     newTransitionBtn_->setObjectName(QStringLiteral("newTransitionButton"));
     renameTransitionBtn_ = new FitPushButton(tr("Rename…"));
     deleteTransitionBtn_ = new FitPushButton(tr("Delete…"));
-    for (QPushButton* button : {transitionGraphBtn_, setRenderBtn_, newTransitionBtn_,
+    for (QPushButton* button : {transitionGraphBtn_, setRenderBtn_, setPlannerBtn_, newTransitionBtn_,
                                 renameTransitionBtn_, deleteTransitionBtn_}) {
         button->setFixedHeight(20);
         button->hide();
@@ -1067,6 +1072,7 @@ LibraryWidget::LibraryWidget(TrackLibrary* library, AudioEngine* engine,
     connect(newTransitionBtn_, &QPushButton::clicked, this,
             &LibraryWidget::newTransitionRequested);
     connect(setRenderBtn_, &QPushButton::clicked, this, &LibraryWidget::setRenderRequested);
+    connect(setPlannerBtn_, &QPushButton::clicked, this, &LibraryWidget::setPlannerRequested);
     connect(transitionGraphBtn_, &QPushButton::clicked, this,
             &LibraryWidget::showTransitionGraph);
     connect(deleteTransitionBtn_, &QPushButton::clicked, this,
@@ -1176,6 +1182,7 @@ void LibraryWidget::showTab(int index)
     newTransitionBtn_->setVisible(transitions);
     transitionGraphBtn_->setVisible(transitions);
     setRenderBtn_->setVisible(transitions);
+    setPlannerBtn_->setVisible(transitions);
     updateTransitionButtons();
 }
 

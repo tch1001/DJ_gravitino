@@ -40,6 +40,10 @@ foreach(t ${TEST_SRCS})
     elseif(name STREQUAL "test_audio_alignment")
         target_sources(${name} PRIVATE ${CMAKE_SOURCE_DIR}/src/ui/Theme.cpp)
         target_link_libraries(${name} PRIVATE Qt6::Widgets)
+    elseif(name STREQUAL "test_set_planner_window")
+        target_sources(${name} PRIVATE ${CMAKE_SOURCE_DIR}/src/ui/SetPlannerWindow.cpp
+            ${CMAKE_SOURCE_DIR}/src/ui/Theme.cpp)
+        target_link_libraries(${name} PRIVATE Qt6::Widgets)
     elseif(name STREQUAL "test_set_render_window")
         target_sources(${name} PRIVATE ${CMAKE_SOURCE_DIR}/src/ui/SetRenderWindow.cpp
             ${CMAKE_SOURCE_DIR}/src/ui/Theme.cpp)
@@ -61,6 +65,7 @@ foreach(t ${TEST_SRCS})
             ${CMAKE_SOURCE_DIR}/src/ui/TonePlayEditor.cpp
             ${CMAKE_SOURCE_DIR}/src/ui/TransitionFieldsEditor.cpp
             ${CMAKE_SOURCE_DIR}/src/ui/SetRenderWindow.cpp
+            ${CMAKE_SOURCE_DIR}/src/ui/SetPlannerWindow.cpp
             ${CMAKE_SOURCE_DIR}/src/ui/TransitionGraphWindow.cpp
             ${CMAKE_SOURCE_DIR}/src/ui/Flx4TutorialWidget.cpp)
         target_link_libraries(${name} PRIVATE gvtipc Qt6::Widgets)

@@ -79,10 +79,17 @@ cmake --build build
    playhead without interrupting playback (and leaves a paused deck paused).
    The counter below the disc shows the canonical fractional beat used by
    `.transition` files.
-   Keyboard: **S** toggles left-deck play/pause, **K** toggles right-deck
-   play/pause; **A/D** jump left back/forward 8 beats, **J/L** do the same on
-   the right. These follow the visible Live/Preparation workspace, ignore held
-   key repeats, and do not intercept typing, dialogs, or editor audition.
+   Keyboard: **W/E/R** = left-deck back 8 beats / play-pause / forward 8 beats;
+   **U/I/O** does the same on the right. Pads 1–8 use `ASDFZXCV`
+   on the left and `JKL;M,./` on the right (the final key is slash).
+   Pad keys follow the selected bank, including normal or transition CUSTOM.
+   In HOT CUE mode, **Shift + a pad key** removes that song hot cue; temporary
+   transition cues and other pad banks are protected.
+   Hold a cue to preview, release to return, or press **E/I** while holding it
+   to keep playing. These follow the visible Live/Preparation workspace, ignore
+   held-key repeats, and do not intercept typing, dialogs, or editor audition.
+   Press **Escape** or click outside the library search to return to deck
+   hotkeys without clearing your search.
 3. **Record a transition**: with the outgoing deck playing, hit ● REC, do your
    blend (channel faders, EQ, sync, hot cues — mouse or FLX4), then
    ■ STOP & SAVE and name it. It lands in `~/Music/Gravitino/Transitions/` as
@@ -96,7 +103,7 @@ cmake --build build
    ▶ PERFORM executes it beat-perfectly at whatever tempo you're running. If
    the transition uses stems that are not ready, the setup row warns you and
    offers **PREPARE STEMS** before Perform or Prime can start. Use **Graph…**
-   beside New to open the separate force-directed set planner; hover any song
+   beside New to open the separate force-directed library graph; hover any song
    to highlight its longest feasible route and estimated time to the end.
    The Library sidebar's **Undone** smart folder shows analyzed songs with no
    incoming or outgoing transition, so gaps in a planned set are easy to find.
@@ -124,8 +131,8 @@ cmake --build build
    unchanged; source positions shift together and tempo ratios retain playback
    BPM. Tone play samples the selected outgoing song. Review the slice and
    musical phrasing before saving; this does not make different songs equivalent.
-7. **Record a whole set**: choose **Record set…** in the transition library or
-   **Transitions ▸ Record Set to WAV…**. Check transitions and add them to the
+7. **Record a whole set**: choose **Live queue / Record set…** in the transition
+   library. Check transitions and add them to the
    ordered queue, or paste one song per line into **From song list…**. Missing
    or ambiguous edges, incompatible audio, missing stems and already-passed
    entry points are reported before export. Use **Audio files…** when several
@@ -138,6 +145,23 @@ cmake --build build
    with recipes, exact transition timing and BPM/EQ ramps embedded in a `gvtm`
    JSON chunk, plus ordinary title/chapter tags. Source transitions, beatgrids
    and permanent cues are never edited. Standard WAV's 4 GiB limit applies.
+8. **Plan a branching set**: click **Set planner…** beside Live queue / Record
+   set (also under the Transitions menu). Double-click available transitions
+   to build a graph, drag songs to arrange it, and select edges to label them
+   or **Make default / arm**. The highlighted route follows one default edge
+   per song and plays hands-off; accidental cycles are rejected. Save/Open
+   uses a separate local `.setplan.json`, containing layout, labels, defaults
+   and recipe references—not copies or edits of your transitions. You can
+   import an acyclic linear `.set.json` and send a graph's default route to
+   the queue for WAV export.
+   **Play default route** uses the same protected live decks as Live Queue.
+   Choose a separate preparation output for headphones; preparation controls
+   stay independent of the audience's music. Add newly saved transitions or
+   arm a different future branch while playing, including extending the final
+   song. Completed/playing edges stay locked; already-passed or incompatible
+   entries are refused without restarting audio. Moving nodes and editing
+   labels never reloads playback. Closing the planner leaves music running.
+   See [SET_PLANNER.md](docs/SET_PLANNER.md) for the workflow and safety limits.
 
 The set tool also runs independently without opening an audio device:
 

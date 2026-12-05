@@ -46,6 +46,7 @@ signals:
     void transitionEditRequested(const QString& filePath);
     void newTransitionRequested();
     void setRenderRequested();
+    void setPlannerRequested();
 
 public slots:
     void browseBy(int rows);             // physical browser encoder
@@ -122,6 +123,7 @@ private:
     QPushButton* deleteTransitionBtn_ = nullptr;
     QPushButton* transitionGraphBtn_ = nullptr;
     QPushButton* setRenderBtn_ = nullptr;
+    QPushButton* setPlannerBtn_ = nullptr;
     QPushButton* newTransitionBtn_ = nullptr;
     QPushButton* loadABtn_ = nullptr;
     QPushButton* loadBBtn_ = nullptr;

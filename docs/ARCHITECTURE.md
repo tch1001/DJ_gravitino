@@ -442,12 +442,32 @@ byte-identical original caches/recipes, preserved permanent cues/loops, backups,
 rollback and stale-file/grid/catalog refusal. Never run a real library transplant
 as an agent smoke test without the user's explicit choice of files/landmarks.
 
-Main-window transport shortcuts (`S/K` play/pause, `A/D` and `J/L` ±8 beats)
+Main-window transport shortcuts (`E/I` play/pause, `W/R` and `U/O` ±8 beats)
 dispatch UI-origin events to the **visible** workspace's ControlBus, preserving
 recording, normal live takeover, beat-jump clamping and preparation isolation.
 They are non-repeating and ignored for modifiers, text/spin/combo editing,
 popups, dialogs, non-main windows and exclusive editor preview. No audio engine
-or MIDI mapping changes are involved. `test_ui_layout` covers these boundaries.
+or MIDI mapping changes are involved. `DeckKeyboard.h` is the shared mapping for
+input and deck tooltips. `ASDFZXCV` and `JKL;M,./` address pads 1–8 of each deck's
+selected bank via `DeckWidget::triggerPerformancePad`, preserving semantic cue/
+loop dispatch and recorded gesture hints. Real key-up releases the original pad
+even after modifiers change; synthetic auto-repeat releases are ignored. PLAY
+during a cue preview latches it, matching mouse/controller behavior. Keyboard-
+owned holds are released when focus leaves the main performance surface (including
+typing), the window deactivates/hides, the workspace changes or the app closes.
+Bank/track changes clear stale ownership, and an already mouse/controller-held
+pad is not claimed by the keyboard. `test_ui_layout` covers all sixteen pad keys,
+transport, simultaneous holds/latching, recording, temporary cues, focus/modifier/
+workspace/preview isolation and input-ownership cleanup.
+Shift + a pad key is the sole modifier exception: in HOT CUE mode it requests
+the existing guarded cue removal, with no audible gesture. Shifted punctuation
+(`:<>?`) maps back to `;,./`; other pad banks (including temporary CUSTOM),
+already-held pads, auto-repeat, typing and exclusive previews cannot clear cues.
+Library search fields opt into `deckHotkeySearch`: the main-window event filter
+lets Escape return focus to the performance surface and clears search focus on
+outside mouse presses, including controls with `NoFocus`. Search text/filter
+is preserved, clicks still reach their targets, and clicks within the search
+(including its clear button), other windows and modal/popups are unaffected.
 
 `TransitionStore` watches both supported extensions and the library directory,
 debounces file events (including atomic replacement saves), and uses a two-second
@@ -552,7 +572,10 @@ to showing every condensed action start as a labeled cue on the relevant
 deck's overview and zoomed waveforms; a header checkbox can hide them. Raw
 mode retains the prior recorded event table; both views derive from the same
 typed timeline and never alter serialized checkpoints.
-The mixer's former top spacer is a hardware-state strip. It distinguishes
+Both preparation and live-queue mixers have a hardware-state strip, with
+SHOW HW enabled on every launch. Show/freeze choices stay synchronized across
+the two strips; refresh uses the controller's currently selected workspace,
+and physical overlays follow that workspace's deck and mixer widgets. It distinguishes
 SYNC, MISMATCH, PARTIAL/UNKNOWN, and FROZEN; the SHOW HW checkbox adds cyan
 last-reported physical markers/tooltips, GET HW STATE refreshes the MIDI
 connection and reports snapshot completeness, while FREEZE HW explicitly decouples absolute
@@ -1314,6 +1337,79 @@ states, manual takeover/resume, later starts with missing earlier stems,
 upcoming replacement, actual row dragging and Y→* suggestions. Export tests
 continue to compare stream samples and exported PCM within WAV quantization.
 Physical FLX4 routing/LEDs and sustained gig load still need hardware audition.
+
+## Saved branching Set Planner
+
+`SetPlan` is a local DAG of canonical song nodes and immutable recipe references.
+The graph is distinct from the force-directed library explorer and from the
+linear `.set.json` queue. Each non-leaf node names one default outgoing edge;
+the selected start and defaults produce one ordered route. Optional labels,
+layout and compatible local audio preferences belong to the graph, never the
+source transitions. `.setplan.json` uses `gravitino.set-plan`, version 1, atomic
+`QSaveFile` writes and bounded parsing (2 MiB, 256 nodes, 1024 edges; a playable
+route contains 1–200 transitions). Validation rejects cycles in all components,
+including off-route branches. Edits are transactional. IDs and known recording
+aliases join nodes; a conflicting identity is not merged merely by song title.
+Recipe resolution prefers exact path + ID, then a unique ID after rename, and
+rechecks endpoint identity. Missing or ambiguous recipes block the affected
+route rather than silently selecting a replacement.
+
+`SetPlanLive` adapts the chosen path into the existing `SetRenderRequest` and
+`LiveSetSession`. It owns no audio device, transport timer or alternative replay
+implementation. Preflight resolves/pins the chosen audio and rejects joins that
+the ordinary linear queue would handle with a fade/restart. Active/completed
+edges and the start song are immutable while attached. Upcoming route edits
+delegate to `updateUpcoming`; a branch whose entry has already passed is refused
+before changing the schedule. This also allows extending the final playing song.
+`LiveSetSession::scheduleRevision()` identifies accepted schedule changes,
+separate from decoder cancellation generations. Editing through the ordinary
+queue or manual takeover detaches the graph, preventing competing planners from
+silently replacing one another's playback. Restarting a graph requires stopping
+the existing session explicitly. Source snapshots remain validated against disk.
+
+An explicit **Play from here** / **Fade in from here** uses a session-local start
+node and preserves the graph's saved start. Preflight resolves only that default
+suffix, so earlier songs are not required. A leaf becomes one explicit local
+asset with no transition; `planLiveSet` validates that one-song request while
+the export planner keeps its transition requirement. A leaf can gain a future
+outgoing edge through the same seamless live-update checks.
+**Play silently from here** uses the same route with a silent-start flag. Both
+live channel faders close through ControlBus before loading; the starting song
+plays at fader zero and the UI opens the live workspace. A GUI-thread hold
+suppresses scheduler automation and atomic entry arming until a human UI/MIDI
+event opens the outgoing fader. Seeking/manual takeover retains this hold;
+unmuting re-arms only a fresh forward entry crossing. The hold stops at EOF
+instead of advancing silently into another song. Ordinary and fade-in starts
+reset it, including starts queued behind a canceled decode. PFL stays pre-fader.
+LiveSetSession applies optional output fade-in and explicit fade-to-stop gains
+in its existing audio callback using atomic frame counters (no allocation or
+locks). Tick completes the stop after silence; it does not advance the queue
+to another edge during fade-out. Musical replans wait until that stop, while
+ordinary label/layout changes remain independent. Authored faders, recipes,
+preparation audio and recording formats are unchanged.
+
+`SetPlannerWindow` provides stable-ID selection, draggable nodes, default-path
+highlighting, edge labels, per-song audio choices and live/preparation controls.
+Label/layout and off-route-only edits bypass live replan; item drag callbacks
+update paths/positions but never clear/rebuild their scene. Scroll bounds stay
+fixed while a scene item owns the mouse grab; a coalesced timer updates them
+after release, avoiding Qt's synchronous scroll-range/mouse-move recursion.
+Canvas destruction disconnects scene callbacks before its member data is freed.
+A presentation timer
+reads existing live state only. Library/stem changes debounce preflight and add
+new recipes to the browser; adding one to the graph is explicit. File relocation
+is guarded during live/visible planning; hidden plans follow audio path changes
+in memory and become dirty, without rewriting saved plans automatically.
+The main preparation/live workspaces, MASTER lease, selected headphone output,
+MIDI isolation and existing controller LEDs remain authoritative. Closing a
+planner prompts for unsaved graph work but does not stop live music. Export
+flattens the default path into the existing linear queue/renderer.
+
+Tests cover bounded persistence, aliases, cyclic/repeated-edge rejection,
+default selection, missing/renamed sources, actual mouse drags, node/label edits
+without audio reloading, live branch replacement, active-prefix protection,
+passed-entry refusal, final-song extension and competing-queue detachment.
+Physical FLX4/headphone routing and long gig loads still require hardware checks.
 
 ## Local app control
 

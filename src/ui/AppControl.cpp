@@ -1,6 +1,7 @@
 #include "AppControl.h"
 #include "MainWindow.h"
 #include "SetRenderWindow.h"
+#include "SetPlannerWindow.h"
 #include "TransitionEditor.h"
 #include "../transitions/LiveSetSession.h"
 #include "../transitions/TransitionGraph.h"
@@ -238,6 +239,7 @@ QJsonValue AppControl::call(const QString& method,const QJsonObject& p) {
         if(w->ensureSetPlanner()->exportRunning()) throw Error{-32000,"Wait for the active export to finish"};
         if(w->transitionRecorder_->isRecording()) throw Error{-32000,"Finish or cancel transition recording before IPC quit"};
         if(w->transitionEditor_ && w->transitionEditor_->isVisible()) throw Error{-32000,"Close the transition editor before IPC quit to preserve unsaved edits"};
+        if(w->graphPlanner_ && w->graphPlanner_->isDirty()) throw Error{-32000,"Save the Set Planner graph before IPC quit to preserve unsaved edits"};
         if(w->rec_ && w->rec_->isRecording() && !boolean(p,"stop_recording")) throw Error{-32000,"Recording is active; specify stop_recording"};
         if((live->running() || w->engine_->deck(0).playing || w->engine_->deck(1).playing) && !boolean(p,"stop_playback")) throw Error{-32000,"Playback is active; specify stop_playback"};
         record(method);

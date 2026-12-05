@@ -1,4 +1,5 @@
 #include "DeckWidget.h"
+#include "DeckKeyboard.h"
 #include "FitButton.h"
 #include "Theme.h"
 #include "../audio/TempoRange.h"
@@ -611,7 +612,10 @@ DeckWidget::DeckWidget(int deckIndex, ControlBus* bus, AudioEngine* engine,
     playBtn_->setObjectName(
         QStringLiteral("deck%1PlayButton").arg(deckIndex_));
     playBtn_->setCheckable(true);
-    playBtn_->setToolTip(tr("Play/pause. Keyboard in the main deck view: %1").arg(deckIndex_==0?"S":"K"));
+    playBtn_->setToolTip(tr("Play/pause: %1. Jump back/forward 8 beats: %2 / %3. "
+                           "Press Play while holding a cue key to keep playing.")
+        .arg(QChar(kDeckPlayKeys[deckIndex_])).arg(QChar(kDeckJumpBackKeys[deckIndex_]))
+        .arg(QChar(kDeckJumpForwardKeys[deckIndex_])));
     cueBtn_ = new FitPushButton(tr("CUE")); // hold-to-preview: NOT checkable
     syncBtn_ = new FitPushButton(tr("BEAT SYNC"));
     syncBtn_->setObjectName(QStringLiteral("deck%1BeatSyncButton").arg(deckIndex_));
@@ -919,7 +923,7 @@ DeckWidget::DeckWidget(int deckIndex, ControlBus* bus, AudioEngine* engine,
         const double beats = j.beats;
         if (std::abs(beats)==8)
             b->setToolTip(b->toolTip()+tr(" · Keyboard in the main deck view: %1")
-                .arg(deckIndex_==0?(beats<0?"A":"D"):(beats<0?"J":"L")));
+                .arg(QChar(beats < 0 ? kDeckJumpBackKeys[deckIndex_] : kDeckJumpForwardKeys[deckIndex_])));
         connect(b, &QPushButton::pressed, this,
                 [this, beats] { dispatch(ControlId::BeatJump, beats); });
     }
@@ -1583,6 +1587,8 @@ void DeckWidget::syncPerformancePadUi()
 
         QString color;
         QString tooltip;
+        const auto keyboardHint = tr("\nKeyboard: %1 (hold/release; follows the selected pad bank)")
+            .arg(QChar(kDeckPadKeys[deckIndex_][pad]));
         if (padMode_ == PerformancePadMode::Sampler &&
             usesTransitionCustomBank()) {
             const bool set = std::isfinite(temporaryTransitionCueSecs_[pad]) &&
@@ -1603,7 +1609,7 @@ void DeckWidget::syncPerformancePadUi()
                     : tr("Temporary transition cue %1 — hold to preview; drag to PLAY to continue. Permanent track cues are unchanged")
                           .arg(pad + 1))
                 : tr("Unused temporary transition cue slot %1").arg(pad + 1);
-            button->setToolTip(tooltip);
+            button->setToolTip(tooltip + keyboardHint);
             if (color.isEmpty()) {
                 button->setStyleSheet(QStringLiteral(
                     "QPushButton { font-size:9px; font-weight:bold; }"));
@@ -1621,8 +1627,8 @@ void DeckWidget::syncPerformancePadUi()
             const bool set = track && track->hotCues[pad] >= 0.0;
             if (set) color = hotCueColor(pad).name();
             tooltip = tr("Hot cue %1 — hold to preview; drag and release over "
-                         "PLAY to continue; SHIFT-click or right-click: remove")
-                          .arg(pad + 1);
+                         "PLAY to continue; SHIFT-click, right-click or Shift+%2: remove")
+                          .arg(pad + 1).arg(QChar(kDeckPadKeys[deckIndex_][pad]));
             break;
         }
         case PerformancePadAction::VocalEcho:
@@ -1709,7 +1715,7 @@ void DeckWidget::syncPerformancePadUi()
                           .arg(assignment.value);
             break;
         }
-        button->setToolTip(tooltip);
+        button->setToolTip(tooltip + keyboardHint);
 
         if (color.isEmpty()) {
             button->setStyleSheet(QStringLiteral(

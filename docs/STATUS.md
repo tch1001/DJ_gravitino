@@ -6,6 +6,221 @@
 
 ## Current state (update the date/line when you change things)
 
+### 2026-12-05 — Checkpoint commit of the 2026-10-16 to 2026-10-23 work
+
+At the user's request, committed everything described in the entries below
+from 2026-10-16 (keyboard transport/pads, search focus) through 2026-10-23
+(Set Planner, node-drag crash fix, selected-node starts/fades, silent start).
+The "no commit" notes in those entries are superseded by this checkpoint.
+The build and tests were NOT rerun for this commit; the last recorded full
+pass is the 2026-10-23 entry (55 serial CTests plus selftest). `git diff
+--check` was clean. Not pushed. No user music, recipe, grid, cue or loop was
+touched. Whether the `~/Music/Music` startup stall noted on 2026-10-23 still
+occurs was not rechecked.
+
+### 2026-10-23 — Silent selected-node start
+
+Added Play silently from here beside the graph's selected-song playback
+buttons. It starts that suffix/leaf with both live channel faders at zero and
+opens Live queue decks for seeking and manual fader control. Silent-start
+scheduler hold survives seeking/manual takeover, prevents an authored entry
+from opening the incoming channel, and releases on outgoing fader >0 from
+UI/MIDI. A passed entry never fires on unmute; a fresh rewind/crossing retains
+the existing manual behavior. Headphone CUE is independent. EOF stops the
+silent route; normal/fade starts and stop reset the flag. Pending decoder
+restarts preserve the selected mode. No callback allocation/lock was added.
+
+Regression coverage added for actual graph button/switch-workspace signal,
+saved-start/dirty preservation, silence past an entry and while seeking,
+manual unmute, fresh entry crossing, leaf and canceled-decode starts.
+Full build, all 55 serial CTests (68.43 s), isolated audio selftest and diff
+whitespace checks pass. Native UI restart verification is blocked by a separate
+filesystem stall: launched PIDs 55457/55626 wait in TrackLibrary::refreshFolders
+at opendir; a direct `ls -la /Users/fish/Music/Music` and recursive `rg --files`
+also hang. Stopped those new startup/diagnostic processes; no active playback
+was interrupted. The tested binary is built, but the app is not running.
+Sample: /tmp/gravitino-silent-start-launch.sample.txt. No folder was changed
+to bypass this problem. Before restarting, saved the user's one unsaved node
+position through the existing Save button; the 50-node/49-edge graph differs
+only in that node's x/y. Previous graph copy:
+tmp/baby-to-i-love-it-before-silent-start-20261023-182310.setplan.json.
+No user music, recipes, grids, cues or loops edited. No commit/push performed.
+
+### 2026-10-23 — Selected-node starts, output fades and live hardware controls
+
+The graph's song inspector now offers Play from here, Fade in from here and
+Fade out, with a shared 0.1–30 second duration (default 3). Selected starts
+follow that node's default suffix and preserve the saved start/dirty state;
+active highlights and seamless branch edits use the session-local start. Final
+or isolated songs play through one explicit compatible local asset, and can
+gain an outgoing transition while playing. Earlier songs are not preflighted
+for a selected suffix. Saved graph/linear formats and recipe data are unchanged.
+
+LiveSetSession's existing callback applies the output envelopes using atomic
+frame counts. Fade out keeps the current audio until silence, then stops via
+the GUI tick; it never auto-advances the queue mid-fade. Paused/loading routes
+can stop immediately. Musical route updates are refused during fade-out;
+labels/layout remain independent. Manual takeover cancels these envelopes.
+
+Both preparation and live-queue mixers now show hardware-state strips. SHOW HW
+defaults to true on each launch. Show/freeze state is synchronized across the
+two surfaces; refresh, disconnect and Tutor freeze guards are shared. Hardware
+overlays still target the visible workspace's controls and its MIDI target.
+
+Tests cover real selected-node buttons, middle/leaf starts, unchanged saved
+start/dirty state, selected-suffix branches, extending a playing leaf, exact
+sample gains for fade-in/out, fade-out during transition automation, refusal
+of mid-fade route edits, paused stopping and both hardware strips. The full
+build, all 55 serial CTests, isolated audio selftest and diff whitespace check
+pass. Launched the updated app as PID 52196; native UI inspection confirmed
+SHOW HW enabled in both workspaces, the new playback/fade controls and the
+loaded 50-song Baby to I Love It graph. Playback was left stopped. No user audio,
+transition, grid, permanent cue or loop was edited; pre-existing work remains
+uncommitted. No commit or push requested/performed.
+
+### 2026-10-23 — Set Planner node-drag crash
+
+The native crash report showed 4,372 recursive scroll/drag frames: updating
+`QGraphicsScene::setSceneRect` from `PlanNode::itemChange` changed scrollbar
+ranges, which synchronously delivered another mouse move. `SetPlanCanvas` now
+updates edge geometry immediately but coalesces scroll-bounds updates through
+a timer. Bounds remain fixed while an item owns the mouse grab and update only
+after release returns to the event loop. No scene rebuild or audio replan occurs
+on drag. Scene callbacks are also disconnected in the canvas destructor before
+its callback/map members are destroyed; closing a selected graph otherwise
+corrupted heap memory during child-scene teardown.
+
+The regression uses disposable fixtures, nonzero scroll ranges on both axes,
+inward/outward boundary drags, event-loop work while grabbed, position/drop
+stability and saved-plan roundtrips. A bounded scene-event filter demonstrated
+the old recursive delivery without overflowing the runner's stack. The existing
+live-drag check still verifies unchanged scene items and schedule revision.
+
+Full desktop/test build, all 55 serial CTests (including native accessibility),
+isolated audio selftest and diff whitespace checks pass. The rebuilt app was
+relaunched as PID 49180. Native UI inspection confirmed Baby to I Love It loaded
+with 50 songs, about 126 minutes and no branch songs; the user had already
+started playback, which was left running. The graph and linear-set files retain
+their original SHA-256 values. No source
+transition, audio, beat grid, cue or loop was edited. Existing uncommitted work
+was preserved; no commit or push requested/performed.
+
+### 2026-10-19 — Saved branching Set Planner
+
+Added **Set planner…** next to Live queue / Record set in both libraries, plus
+the Transitions menu. The separate window builds a song/transition DAG from
+saved recipes, supports draggable nodes, optional edge labels, one default edge
+per song, start-song/audio selection, auto-arrange/zoom and atomic `.setplan.json`
+save/open. Linear `.set.json` files can be imported if acyclic; the default route
+can be sent back to the existing queue for WAV export. Cycles, missing references,
+ambiguous identities and invalid graph fields are rejected without partial edits.
+
+The default route runs through the existing LiveSetSession, MASTER lease and
+preparation output, not a second audio scheduler. Future defaults/new edges can
+change while playing, including extending the final song. Current/completed
+edges and playing assets remain locked. Passed or incompatible entries are
+refused instead of silently fading/restarting; the seamless policy is checked
+again at the session commit boundary after file validation. The ordinary linear
+queue retains its existing fade/restart behavior. Labels/layout never reload
+audio. A schedule revision detaches the graph if another planning surface
+changes the live queue or the DJ manually takes over. Closing the window leaves
+music running; IPC quit refuses unsaved graph edits.
+
+New tests use disposable synthetic audio/recipes for cycle/default/persistence
+checks, actual node drags, branch changes, active-prefix/late-entry protection,
+final-song extension, preparation isolation, competing queue edits and changed
+recipe refusal. Main-window tests cover both button entry points; IPC tests cover
+the unsaved-graph quit guard. An existing search-focus test now explicitly sends
+its fixture's missing trackChanged notification rather than depending on the
+30 Hz display timer to enable the BPM field. No production keyboard behavior
+was changed by this task.
+
+Full build, all 55 CTests (serial), focused tests and diff whitespace checks
+pass. Isolated selftest passed in
+`/tmp/gravitino-set-planner-selftest.3Nbfzg`; compact 1100×760 offscreen visual QA
+is `/tmp/gravitino-set-planner-qa.png`. Physical live/headphone routing and a
+long gig rehearsal still need user audition. Usage and schema notes are in
+`docs/SET_PLANNER.md` and architecture documentation.
+
+No real transition, audio, grid or cue was edited. Pre-existing keyboard/search
+work remains intact and uncommitted. No commit or push requested/performed.
+Gravitino was found running as PID 90658 during final checks; it was NOT stopped
+or restarted. Save work and relaunch to activate the final build.
+
+### 2026-10-16 — WER / UIO transport and keyboard Shift hot-cue removal
+
+Latest mapping supersedes QWE/IOP below: W/E/R = left back 8 / play-pause /
+forward 8 beats; U/I/O = right back 8 / play-pause / forward 8. Pad keys remain
+ASDFZXCV and JKL;M,./. Keyboard Shift + a pad key now requests song hot-cue
+removal in HOT CUE mode through the existing right-click removal path (including
+the preparation workspace's legacy-transition dependency warning). It never
+triggers playback. Shifted :<>? symbols resolve to the right deck's ;,./ pads.
+Other modifiers, text fields/dialogs, exclusive preview, held pads and repeated
+key-downs cannot erase cues. Other banks, including temporary CUSTOM, are
+untouched. Shared key mappings update transport hints; hot-cue tooltips now
+show the actual Shift+key shortcut. MIDI behavior is unchanged.
+
+Build, isolated selftest and diff whitespace checks pass. Full serial CTest:
+52/53 passed initially; the existing timer-sensitive replay progress assertion
+failed once, then `test_transition_replay` passed three isolated consecutive
+runs. UI regressions cover all 16 clears in both workspaces, no audio gestures,
+punctuation, typing/modifier/preview isolation, held-pad safety, temporary cue
+preservation, and remapped transport/latching/search-focus behavior.
+
+No real song, cue, grid or transition file was edited by this task. No commit or
+push. The preceding search-focus build was restarted in PID 80353; that process
+now has the transition editor open, so this newer build was NOT restarted.
+Ask the user to save/close the editor before activating these latest changes.
+
+### 2026-10-16 — Escape / click-away from library search
+
+Escape now returns focus from library search to the main performance window
+without clearing the text/filter. Outside clicks also release search focus,
+including NoFocus pads, labels and library tabs; the clicked control still
+receives its action. Both Preparation and Live libraries use the same opt-in
+property, including the Transitions tab. The embedded clear button and clicks
+inside search keep typing focus; other fields, dialogs and popups retain their
+normal input behavior. The search tooltip documents how to leave it.
+
+Full build, all 53 CTests (serial), isolated selftest and diff whitespace checks
+pass. The first parallel run had a timing-sensitive `test_transition_preview`
+underrun/sample comparison failure; the complete serial rerun passed, with no
+audio-engine edits. New UI regressions exercise Escape, click-away, preserved
+filter text, real pad clicks, clear-button focus, transition searches and BPM
+editing in both workspaces. No user song/grid/cue/transition data changed. No
+commit, push or app restart was requested/performed; relaunch activates this
+patch together with the preceding keyboard mapping changes.
+
+### 2026-10-16 — QWE / IOP transport and two eight-pad keyboard banks
+
+Main-deck transport now uses Q/W/E (back 8 / play-pause / forward 8) on
+the left and I/O/P on the right. ASDFZXCV and JKL;M,./ trigger pads 1–8
+in each visible deck's selected bank, including normal/temporary CUSTOM.
+`DeckKeyboard.h` shares mappings with play/jump/pad tooltips. Keyboard pad
+press/release uses the existing DeckWidget handler and ControlBus, preserving
+hold-preview, cue setting, saved loops/FX, gesture recording and live/prep routing.
+PLAY during a held cue now latches rather than toggling the preview off.
+
+Held-key repeat is suppressed, including synthetic repeat releases. Real
+key-up releases the originating pad despite modifier changes; native identity
+handles shifted punctuation. Focus changes to typing/other windows, app/window
+deactivation/hide, workspace changes and shutdown release keyboard-owned holds.
+Pad state signals clear stale ownership after bank/track changes so a late
+key-up cannot release a new mouse/controller hold. Already-held pads are not
+claimed. Text/numeric/combo fields, dialogs/popups, the editor and exclusive
+preview keep their existing keyboard behavior. No hardware mapping changed.
+
+Full build, all 53 CTests (including native accessibility), isolated selftest
+and `git diff --check` pass. Regression tests cover all sixteen pad keys and
+tooltips, new transport, both-deck latching, recorded gesture hints, CUSTOM
+cue isolation, auto-repeat, modifier/punctuation releases, focus/window/bank/
+track/workspace cleanup and live/preparation/preview isolation. Selftest
+artifacts: `/tmp/gravitino-keyboard-selftest.OYz0wz`.
+
+No real song, grid, cue or transition file was changed. No commit/push/restart
+requested or performed in this turn; the rebuilt shortcuts take effect after
+relaunch. Save/close any editor work before a later requested restart.
+
 ### 2026-10-15 — Editor audio selectors and reusable song variants
 
 First checkpointed all accumulated software work as `87a760f` after rebuilding

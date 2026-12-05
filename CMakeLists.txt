@@ -64,6 +64,8 @@ add_library(gvtcore STATIC
     src/transitions/TransitionPreview.cpp
     src/transitions/SetRenderer.cpp
     src/transitions/LiveSetSession.cpp
+    src/transitions/SetPlan.cpp
+    src/transitions/SetPlanLive.cpp
     src/mobile/MobilePackage.cpp
     src/mobile/MobileRuntime.cpp
     src/midi/MidiEngine.cpp
@@ -100,6 +102,7 @@ add_executable(gravitino MACOSX_BUNDLE
     src/ui/TonePlayEditor.cpp
     src/ui/TransitionFieldsEditor.cpp
     src/ui/SetRenderWindow.cpp
+    src/ui/SetPlannerWindow.cpp
     src/ui/TransitionGraphWindow.cpp
     src/ui/Flx4TutorialWidget.cpp
 )

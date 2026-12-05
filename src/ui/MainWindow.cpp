@@ -1,6 +1,7 @@
 #include "MainWindow.h"
 
 #include "DeckWidget.h"
+#include "DeckKeyboard.h"
 #include "DetailWaveformView.h"
 #include "FitButton.h"
 #include "LibraryWidget.h"
@@ -10,6 +11,7 @@
 #include "TransitionPanel.h"
 #include "TransitionEditor.h"
 #include "SetRenderWindow.h"
+#include "SetPlannerWindow.h"
 #include "../transitions/LiveSetSession.h"
 #include <QCloseEvent>
 #include <QApplication>
@@ -49,43 +51,121 @@
 #include "AppControl.h"
 
 namespace gvt {
+namespace {
+bool consumesDeckKeyboard(QWidget* focus)
+{
+    for (auto* w = focus; w; w = w->parentWidget())
+        if (qobject_cast<QLineEdit*>(w) || qobject_cast<QAbstractSpinBox*>(w) ||
+            qobject_cast<QTextEdit*>(w) || qobject_cast<QPlainTextEdit*>(w) ||
+            qobject_cast<QComboBox*>(w)) return true;
+    return false;
+}
+} // namespace
+
+void MainWindow::releaseKeyboardPads()
+{
+    const auto held = heldKeyboardPads_;
+    heldKeyboardPads_.clear(); // Release may synchronously update focus/UI.
+    for (const auto& press : held)
+        if (press.widget) press.widget->triggerPerformancePad(
+            press.widget->performancePadMode(), press.pad, false);
+}
 
 bool MainWindow::eventFilter(QObject* watched, QEvent* event)
 {
+    if (event->type() == QEvent::ApplicationDeactivate ||
+        (watched == this && (event->type() == QEvent::WindowDeactivate || event->type() == QEvent::Hide)))
+        releaseKeyboardPads();
+    // The release belongs to the original deck, even if focus/modifiers have
+    // changed since key-down. Never strand a cue preview or momentary effect.
+    if (event->type() == QEvent::KeyRelease) {
+        auto* key = static_cast<QKeyEvent*>(event);
+        auto found = heldKeyboardPads_.find(unshiftedDeckPadKey(key->key()));
+        if (found == heldKeyboardPads_.end()) {
+            // Shift may turn '/' into '?' (or ';' into ':') before key-up.
+            // Native identity still refers to the originally pressed key.
+            found = std::find_if(heldKeyboardPads_.begin(), heldKeyboardPads_.end(), [&](const auto& press) {
+                return (key->nativeScanCode() && key->nativeScanCode() == press.scanCode) ||
+                       (key->nativeVirtualKey() && key->nativeVirtualKey() == press.virtualKey);
+            });
+        }
+        if (found != heldKeyboardPads_.end()) {
+            if (!key->isAutoRepeat()) {
+                const auto press = found.value(); heldKeyboardPads_.erase(found);
+                if (press.widget) press.widget->triggerPerformancePad(
+                    press.widget->performancePadMode(), press.pad, false);
+            }
+            key->accept(); return true;
+        }
+    }
     auto* widget = qobject_cast<QWidget*>(watched);
-    if (event->type() != QEvent::KeyPress || !widget || widget->window() != this ||
+    if (!widget || widget->window() != this ||
         QApplication::activeModalWidget() || QApplication::activePopupWidget())
         return QMainWindow::eventFilter(watched,event);
-    auto* key = static_cast<QKeyEvent*>(event);
-    if (key->modifiers() != Qt::NoModifier) return false;
-    int deck = -1;
-    double jump = 0;
-    switch (key->key()) {
-    case Qt::Key_S: deck=0; break;
-    case Qt::Key_K: deck=1; break;
-    case Qt::Key_A: deck=0; jump=-8; break;
-    case Qt::Key_D: deck=0; jump=8; break;
-    case Qt::Key_J: deck=1; jump=-8; break;
-    case Qt::Key_L: deck=1; jump=8; break;
-    default: return false;
+    // Most performance controls deliberately do not take focus. Clicking one
+    // must still leave library search, without consuming its mouse action or
+    // clearing the filter. The property also covers the live library instance.
+    auto* search = qobject_cast<QLineEdit*>(QApplication::focusWidget());
+    if (search && search->window() == this && search->property("deckHotkeySearch").toBool()) {
+        if ((event->type() == QEvent::MouseButtonPress || event->type() == QEvent::MouseButtonDblClick) &&
+            widget != search && !search->isAncestorOf(widget))
+            search->clearFocus();
+        if (event->type() == QEvent::KeyPress) {
+            auto* key = static_cast<QKeyEvent*>(event);
+            if (key->key() == Qt::Key_Escape && key->modifiers() == Qt::NoModifier) {
+                setFocus(Qt::OtherFocusReason);
+                key->accept();
+                return true;
+            }
+        }
     }
-    const auto editing = [](QWidget* focus) {
-        for (auto* w=focus; w; w=w->parentWidget())
-            if (qobject_cast<QLineEdit*>(w) || qobject_cast<QAbstractSpinBox*>(w) ||
-                qobject_cast<QTextEdit*>(w) || qobject_cast<QPlainTextEdit*>(w) ||
-                qobject_cast<QComboBox*>(w)) return true;
-        return false;
-    };
-    if (editing(widget) || editing(QApplication::focusWidget())) return false;
+    if (event->type() != QEvent::KeyPress)
+        return QMainWindow::eventFilter(watched,event);
+    auto* key = static_cast<QKeyEvent*>(event);
+    const bool clearCue = key->modifiers() == Qt::ShiftModifier;
+    if (key->modifiers() != Qt::NoModifier && !clearCue) return false;
+    const int mappedKey = clearCue ? unshiftedDeckPadKey(key->key()) : key->key();
+    int deck = -1;
+    int pad = -1;
+    double jump = 0;
+    for (int i = 0; i < 2; ++i) {
+        if (key->key() == kDeckPlayKeys[i]) deck = i;
+        if (key->key() == kDeckJumpBackKeys[i]) { deck = i; jump = -8; }
+        if (key->key() == kDeckJumpForwardKeys[i]) { deck = i; jump = 8; }
+        for (int p = 0; p < 8; ++p)
+            if (mappedKey == kDeckPadKeys[i][p]) { deck = i; pad = p; }
+    }
+    if (deck < 0 || (clearCue && pad < 0)) return false;
+    if (consumesDeckKeyboard(widget) || consumesDeckKeyboard(QApplication::focusWidget())) return false;
     // Never alter the hidden decks behind an editor/other preview, nor repeat
     // a held key. Dispatch through the same bus as mouse/controller gestures.
-    if (key->isAutoRepeat() || engine_->exclusivePreviewActive()) return true;
+    if (key->isAutoRepeat() || heldKeyboardPads_.contains(mappedKey) || engine_->exclusivePreviewActive()) return true;
     const bool live = deckWorkspaces_->currentIndex()==1;
     auto* target = live ? liveSet_->liveEngine() : engine_;
     auto* targetBus = live ? liveSet_->liveBus() : bus_;
-    if (!target->deck(deck).track()) return true;
+    if (!target->deck(deck).track() || target->exclusivePreviewActive()) return true;
+    if (pad >= 0) {
+        auto* surface = visibleDeck(deck);
+        if (clearCue) {
+            // Reuse right-click/SHIFT-click removal and its legacy dependency
+            // warning. Never clear hidden song cues while viewing another bank,
+            // trigger a temporary transition cue, or disturb an existing hold.
+            if (surface->performancePadMode() == PerformancePadMode::HotCue &&
+                !(surface->performancePadPressedMask() & (1u << pad)))
+                surface->requestHotCueClear(pad);
+            key->accept(); return true;
+        }
+        // Do not steal/release a pad already held by the mouse or controller.
+        if (!(surface->performancePadPressedMask() & (1u << pad))) {
+            surface->triggerPerformancePad(surface->performancePadMode(), pad, true);
+            if (surface->performancePadPressedMask() & (1u << pad))
+                heldKeyboardPads_.insert(key->key(), {surface, pad, key->nativeScanCode(), key->nativeVirtualKey()});
+        }
+        key->accept(); return true;
+    }
     const auto control = jump != 0 ? ControlId::BeatJump :
-        (target->deck(deck).playing.load() ? ControlId::Stop : ControlId::Play);
+        (target->deck(deck).playing.load() && !target->deck(deck).previewActive()
+            ? ControlId::Stop : ControlId::Play);
     targetBus->dispatch({deck,control,jump != 0 ? jump : 1.0},Origin::Ui);
     key->accept();
     return true;
@@ -93,11 +173,13 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event)
 
 void MainWindow::closeEvent(QCloseEvent* event)
 {
+    if (graphPlanner_ && !graphPlanner_->confirmClose()) { event->ignore(); return; }
     if (liveSet_ && liveSet_->protectedRouting() && liveSet_->running() &&
         QMessageBox::question(this,tr("Stop the live set and quit?"),
             tr("The queue is playing on the speakers. Quitting will stop it."))!=QMessageBox::Yes) {
         event->ignore(); return;
     }
+    releaseKeyboardPads();
     if (liveSet_) liveSet_->stop();
     QMainWindow::closeEvent(event);
 }
@@ -125,12 +207,17 @@ MainWindow::MainWindow(ControlBus* bus, AudioEngine* engine,
     deckA_ = new DeckWidget(0, bus_, engine_);
     deckB_ = new DeckWidget(1, bus_, engine_);
     mixer_ = new MixerWidget(bus_);
-    auto* hardwareHost = new QWidget(mixer_);
+    const auto makeHardwareStrip=[this](MixerWidget* mixer,bool live){
+    auto*& hardwareSyncLabel_=live?this->liveHardwareSyncLabel_:this->hardwareSyncLabel_;
+    auto*& showHardwareCheck_=live?this->liveShowHardwareCheck_:this->showHardwareCheck_;
+    auto*& freezeHardwareCheck_=live?this->liveFreezeHardwareCheck_:this->freezeHardwareCheck_;
+    auto*& getHardwareStateBtn_=live?this->liveGetHardwareStateBtn_:this->getHardwareStateBtn_;
+    auto* hardwareHost = new QWidget(mixer);
     auto* hardwareLayout = new QVBoxLayout(hardwareHost);
     hardwareLayout->setContentsMargins(2, 1, 2, 1);
     hardwareLayout->setSpacing(1);
     hardwareSyncLabel_ = new QLabel(tr("HW UNKNOWN"), hardwareHost);
-    hardwareSyncLabel_->setObjectName(QStringLiteral("hardwareSyncStatus"));
+    hardwareSyncLabel_->setObjectName(live?QStringLiteral("liveHardwareSyncStatus"):QStringLiteral("hardwareSyncStatus"));
     hardwareSyncLabel_->setAlignment(Qt::AlignCenter);
     hardwareSyncLabel_->setStyleSheet(
         QStringLiteral("color:%1; font-size:9px; font-weight:bold;")
@@ -140,12 +227,13 @@ MainWindow::MainWindow(ControlBus* bus, AudioEngine* engine,
     hardwareButtons->setContentsMargins(0, 0, 0, 0);
     hardwareButtons->setSpacing(3);
     showHardwareCheck_ = new QCheckBox(tr("SHOW HW"), hardwareHost);
-    showHardwareCheck_->setObjectName(QStringLiteral("showHardwareState"));
+    showHardwareCheck_->setObjectName(live?QStringLiteral("liveShowHardwareState"):QStringLiteral("showHardwareState"));
+    showHardwareCheck_->setChecked(true);
     showHardwareCheck_->setFixedHeight(18);
     showHardwareCheck_->setToolTip(
         tr("Overlay the last physical positions reported by the controller"));
     freezeHardwareCheck_ = new QCheckBox(tr("FREEZE HW"), hardwareHost);
-    freezeHardwareCheck_->setObjectName(QStringLiteral("freezeHardwareInput"));
+    freezeHardwareCheck_->setObjectName(live?QStringLiteral("liveFreezeHardwareInput"):QStringLiteral("freezeHardwareInput"));
     freezeHardwareCheck_->setFixedHeight(18);
     freezeHardwareCheck_->setToolTip(
         tr("Keep knobs and absolute faders from changing software; buttons remain live"));
@@ -155,13 +243,15 @@ MainWindow::MainWindow(ControlBus* bus, AudioEngine* engine,
     getHardwareStateBtn_ = new FitPushButton(
         tr("GET HW STATE"), hardwareHost);
     getHardwareStateBtn_->setObjectName(
-        QStringLiteral("getHardwareState"));
+        live?QStringLiteral("liveGetHardwareState"):QStringLiteral("getHardwareState"));
     getHardwareStateBtn_->setFixedHeight(18);
     getHardwareStateBtn_->setToolTip(
         tr("Refresh the controller connection and compare the latest reported "
            "physical positions. Move an unknown knob or fader once to capture it."));
     hardwareLayout->addWidget(getHardwareStateBtn_);
-    mixer_->setTopWidget(hardwareHost);
+    mixer->setTopWidget(hardwareHost);
+    };
+    makeHardwareStrip(mixer_,false);
     auto* deckRow = new QHBoxLayout;
     deckRow->setSpacing(6);
     deckRow->addWidget(deckA_, 1);
@@ -271,6 +361,7 @@ MainWindow::MainWindow(ControlBus* bus, AudioEngine* engine,
                          &MainWindow::openTransitionsFolder);
     QAction* newTransitionAction = transMenu->addAction(tr("New Transition…"));
     QAction* renderSetAction = transMenu->addAction(tr("Live Queue / Record Set…"));
+    QAction* graphPlanAction = transMenu->addAction(tr("Set Planner…"));
     QMenu* settingsMenu = menuBar()->addMenu(tr("&Settings"));
     audioOutputMenu_ = settingsMenu->addMenu(tr("Audio Output"));
     audioOutputMenu_->setToolTipsVisible(true);
@@ -385,10 +476,11 @@ MainWindow::MainWindow(ControlBus* bus, AudioEngine* engine,
             [this](bool frozen) {
                 QSignalBlocker block(freezeHardwareCheck_);
                 freezeHardwareCheck_->setChecked(frozen);
+                if(liveFreezeHardwareCheck_){const QSignalBlocker liveBlock(liveFreezeHardwareCheck_);liveFreezeHardwareCheck_->setChecked(frozen);}
                 refreshHardwareStateUi();
             });
     connect(showHardwareCheck_, &QCheckBox::toggled, this,
-            [this] { refreshHardwareStateUi(); });
+            [this](bool show) {if(liveShowHardwareCheck_){const QSignalBlocker block(liveShowHardwareCheck_);liveShowHardwareCheck_->setChecked(show);}refreshHardwareStateUi(); });
     connect(getHardwareStateBtn_, &QPushButton::clicked, this, [this] {
         midi_->refreshHardwareState();
         if (!midi_->controllerConnected()) {
@@ -454,6 +546,7 @@ MainWindow::MainWindow(ControlBus* bus, AudioEngine* engine,
             [this](bool open) {
                 freezeHardwareCheck_->setEnabled(
                     hardwareControlsAvailable_ && !open);
+                if(liveFreezeHardwareCheck_)liveFreezeHardwareCheck_->setEnabled(hardwareControlsAvailable_&&!open);
             });
     connect(midi_, &MidiEngine::hardwareControlObserved, transitionPanel_,
             &TransitionPanel::observeTutorialHardwareControl);
@@ -514,6 +607,13 @@ MainWindow::MainWindow(ControlBus* bus, AudioEngine* engine,
     }
     liveRow->addWidget(liveDecks_[0],1);
     liveMixer_=new MixerWidget(liveSet_->liveBus());
+    makeHardwareStrip(liveMixer_,true);
+    liveShowHardwareCheck_->setChecked(showHardwareCheck_->isChecked());
+    liveFreezeHardwareCheck_->setChecked(midi_->hardwareInputFrozen());
+    connect(liveShowHardwareCheck_,&QCheckBox::toggled,this,[this](bool show){showHardwareCheck_->setChecked(show);refreshHardwareStateUi();});
+    connect(liveFreezeHardwareCheck_,&QCheckBox::toggled,midi_,&MidiEngine::setHardwareInputFrozen);
+    connect(liveGetHardwareStateBtn_,&QPushButton::clicked,getHardwareStateBtn_,&QPushButton::click);
+    onMidiConnection(midi_->controllerConnected(),midi_->controllerName());
     liveRow->addWidget(liveMixer_,0,Qt::AlignTop);
     liveRow->addWidget(liveDecks_[1],1); liveLayout->addLayout(liveRow);
     auto* liveTransitionStatus=new QLabel(liveHost);
@@ -590,6 +690,7 @@ MainWindow::MainWindow(ControlBus* bus, AudioEngine* engine,
     connect(engine_,&AudioEngine::outputDeviceChanged,this,updatePreparationBanner);
     const auto openSetRenderer = [this] {
         ensureSetPlanner();
+        if(graphPlanner_ && graphPlanner_->attached()) setRenderWindow_->setRequest(graphPlanner_->liveRequest());
         // show()/raise() alone leave a minimized planner in the Dock on macOS.
         // Restore the existing window so every queue entry point remains useful.
         setRenderWindow_->setWindowState(setRenderWindow_->windowState() & ~Qt::WindowMinimized);
@@ -603,6 +704,11 @@ MainWindow::MainWindow(ControlBus* bus, AudioEngine* engine,
     });
     connect(liveQueueAccess,&QPushButton::clicked,this,openSetRenderer);
     connect(libraryWidget_,&LibraryWidget::setRenderRequested,this,openSetRenderer);
+    connect(liveLibrary_,&LibraryWidget::setRenderRequested,this,openSetRenderer);
+    const auto openGraphPlanner=[this]{auto* planner=ensureGraphPlanner();planner->setWindowState(planner->windowState() & ~Qt::WindowMinimized);planner->show();planner->raise();planner->activateWindow();};
+    connect(graphPlanAction,&QAction::triggered,this,openGraphPlanner);
+    connect(libraryWidget_,&LibraryWidget::setPlannerRequested,this,openGraphPlanner);
+    connect(liveLibrary_,&LibraryWidget::setPlannerRequested,this,openGraphPlanner);
     transitionEditor_ = new TransitionEditorWindow(
         engine_, library_, store_, recorder, player, rec_, stems_, this);
     const auto fileOperationGuard=[this, recorder, player] {
@@ -614,6 +720,8 @@ MainWindow::MainWindow(ControlBus* bus, AudioEngine* engine,
             return tr("Save your work and close the transition editor before moving files.");
         if (setRenderWindow_ && (setRenderWindow_->isVisible() || setRenderWindow_->exportRunning()))
             return tr("Finish the export and close Live Queue / Record Set before moving files.");
+        if (graphPlanner_ && graphPlanner_->isVisible())
+            return tr("Save and close Set Planner before moving files.");
         if(liveSet_->protectedRouting()) return tr("Stop and leave the live session before moving files.");
         return QString();
     };
@@ -1023,6 +1131,20 @@ MainWindow::MainWindow(ControlBus* bus, AudioEngine* engine,
                 });
     }
     qApp->installEventFilter(this);
+    for (auto* surface : {deckA_, deckB_, liveDecks_[0], liveDecks_[1]})
+        connect(surface, &DeckWidget::performancePadStateChanged, this,
+                [this, surface](int, int, unsigned int, unsigned int pressed) {
+            // Bank/track changes can release a pad independently. Its later
+            // key-up must not release a new mouse/controller hold in that slot.
+            for (auto it = heldKeyboardPads_.begin(); it != heldKeyboardPads_.end();) {
+                if (it->widget == surface && !(pressed & (1u << it->pad)))
+                    it = heldKeyboardPads_.erase(it);
+                else ++it;
+            }
+        });
+    connect(qApp, &QApplication::focusChanged, this, [this](QWidget*, QWidget* next) {
+        if (!next || next->window() != this || consumesDeckKeyboard(next)) releaseKeyboardPads();
+    });
 }
 
 void MainWindow::refreshLiveTransitionMarkers()
@@ -1200,6 +1322,7 @@ void MainWindow::refreshTutorialTargetUi(
 
 void MainWindow::refreshHardwareStateUi()
 {
+    const auto mirrorStatus=[this]{if(liveHardwareSyncLabel_){liveHardwareSyncLabel_->setText(hardwareSyncLabel_->text());liveHardwareSyncLabel_->setStyleSheet(hardwareSyncLabel_->styleSheet());liveHardwareSyncLabel_->setToolTip(hardwareSyncLabel_->toolTip());}};
     for (HardwareGhostOverlay* overlay : hardwareGhostOverlays_)
         if (overlay) overlay->deleteLater();
     hardwareGhostOverlays_.clear();
@@ -1215,6 +1338,7 @@ void MainWindow::refreshHardwareStateUi()
         hardwareSyncLabel_->setToolTip(
             frozen ? tr("Absolute hardware controls will remain frozen after reconnection")
                    : tr("Connect a controller to compare its physical controls with software"));
+        mirrorStatus();
         return;
     }
 
@@ -1287,6 +1411,7 @@ void MainWindow::refreshHardwareStateUi()
         detail.isEmpty()
             ? tr("All reported physical controls match software")
             : detail.mid(0, 10).join(QStringLiteral("\n")));
+    mirrorStatus();
 }
 
 void MainWindow::refreshSetupMismatchUi(
@@ -1485,6 +1610,9 @@ void MainWindow::onMidiConnection(bool connected, const QString& name)
     getHardwareStateBtn_->setEnabled(connected);
     freezeHardwareCheck_->setEnabled(
         connected && !transitionPanel_->tutorialViewOpen());
+    if(liveShowHardwareCheck_)liveShowHardwareCheck_->setEnabled(connected);
+    if(liveGetHardwareStateBtn_)liveGetHardwareStateBtn_->setEnabled(connected);
+    if(liveFreezeHardwareCheck_)liveFreezeHardwareCheck_->setEnabled(connected&&!transitionPanel_->tutorialViewOpen());
     if (connected) {
         midiLabel_->setText(
             tr("%1 connected").arg(name.isEmpty() ? tr("controller") : name));
@@ -1536,7 +1664,16 @@ void MainWindow::onRecordingChanged(bool active, const QString& path)
     }
 }
 
-MainWindow::~MainWindow() { if(qApp) qApp->removeEventFilter(this); delete localControl_; midi_->setControlTarget(bus_,engine_); }
+MainWindow::~MainWindow()
+{
+    if (qApp) {
+        qApp->removeEventFilter(this);
+        disconnect(qApp, nullptr, this, nullptr);
+    }
+    releaseKeyboardPads();
+    delete localControl_;
+    midi_->setControlTarget(bus_, engine_);
+}
 SetRenderWindow* MainWindow::ensureSetPlanner() {
     if(!setRenderWindow_) {
         setRenderWindow_=new SetRenderWindow(library_,store_,stems_,this);
@@ -1544,6 +1681,15 @@ SetRenderWindow* MainWindow::ensureSetPlanner() {
         connect(setRenderWindow_,&SetRenderWindow::liveViewRequested,this,[this] { selectWorkspace(true); show(); raise(); activateWindow(); });
     }
     return setRenderWindow_;
+}
+SetPlannerWindow* MainWindow::ensureGraphPlanner() {
+    if(!graphPlanner_) {
+        graphPlanner_=new SetPlannerWindow(library_,store_,liveSet_,stems_,this);
+        connect(graphPlanner_,&SetPlannerWindow::preparationViewRequested,this,[this]{selectWorkspace(false);show();raise();activateWindow();});
+        connect(graphPlanner_,&SetPlannerWindow::liveViewRequested,this,[this]{selectWorkspace(true);show();raise();activateWindow();});
+        connect(graphPlanner_,&SetPlannerWindow::queueRequested,this,[this](const SetRenderRequest& request){auto* queue=ensureSetPlanner();queue->setRequest(request);queue->showNormal();queue->raise();queue->activateWindow();});
+    }
+    return graphPlanner_;
 }
 bool MainWindow::startLocalControl(const QString& path,QString* error) {
     if(!localControl_) localControl_=new AppControl(this);
@@ -1553,6 +1699,7 @@ DeckWidget* MainWindow::visibleDeck(int i) const {
     return deckWorkspaces_->currentIndex()==1 ? liveDecks_[i] : i==0 ? deckA_ : deckB_;
 }
 void MainWindow::selectWorkspace(bool live) {
+    releaseKeyboardPads();
     const QSignalBlocker blocker(deckWorkspace_); deckWorkspace_->setCurrentIndex(live ? 1 : 0);
     deckWorkspaces_->setCurrentIndex(live ? 1 : 0);
     midi_->setControlTarget(live ? liveSet_->liveBus() : bus_,live ? liveSet_->liveEngine() : engine_);

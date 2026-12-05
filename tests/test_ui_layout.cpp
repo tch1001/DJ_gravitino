@@ -13,6 +13,7 @@
 #include "SetRenderFixtures.h"
 #include "ui/Flx4TutorialWidget.h"
 #include "ui/MainWindow.h"
+#include "ui/SetPlannerWindow.h"
 #include "transitions/LiveSetSession.h"
 #include "ui/MixerWidget.h"
 #include "ui/TransitionEditor.h"
@@ -2424,32 +2425,352 @@ void deck_keyboard_shortcuts_follow_the_visible_workspace_without_stealing_typin
         QKeyEvent event(QEvent::KeyPress,value,modifiers,QString(QChar(value).toLower()),repeat);
         QApplication::sendEvent(recipient,&event);
     };
-    key(&window,Qt::Key_S);CHECK(engine.deck(0).playing.load());CHECK(!engine.deck(1).playing.load());
-    key(&window,Qt::Key_S,Qt::NoModifier,true);CHECK(engine.deck(0).playing.load());CHECK(uiEvents==1);
-    key(&window,Qt::Key_S);CHECK(!engine.deck(0).playing.load());
-    key(&window,Qt::Key_K);CHECK(engine.deck(1).playing.load());key(&window,Qt::Key_K);CHECK(!engine.deck(1).playing.load());
+    key(&window,Qt::Key_E);CHECK(engine.deck(0).playing.load());CHECK(!engine.deck(1).playing.load());
+    key(&window,Qt::Key_E,Qt::NoModifier,true);CHECK(engine.deck(0).playing.load());CHECK(uiEvents==1);
+    key(&window,Qt::Key_E);CHECK(!engine.deck(0).playing.load());
+    key(&window,Qt::Key_I);CHECK(engine.deck(1).playing.load());key(&window,Qt::Key_I);CHECK(!engine.deck(1).playing.load());
     engine.deck(0).seekSec(6);engine.deck(1).seekSec(7);
-    key(&window,Qt::Key_A);CHECK(std::abs(engine.deck(0).positionSec()-2)<1e-6);
-    key(&window,Qt::Key_D);CHECK(std::abs(engine.deck(0).positionSec()-6)<1e-6);
-    key(&window,Qt::Key_J);CHECK(std::abs(engine.deck(1).positionSec()-3)<1e-6);
-    key(&window,Qt::Key_L);CHECK(std::abs(engine.deck(1).positionSec()-7)<1e-6);
+    key(&window,Qt::Key_W);CHECK(std::abs(engine.deck(0).positionSec()-2)<1e-6);
+    key(&window,Qt::Key_R);CHECK(std::abs(engine.deck(0).positionSec()-6)<1e-6);
+    key(&window,Qt::Key_U);CHECK(std::abs(engine.deck(1).positionSec()-3)<1e-6);
+    key(&window,Qt::Key_O);CHECK(std::abs(engine.deck(1).positionSec()-7)<1e-6);
     const auto before=uiEvents;key(&window,Qt::Key_A,Qt::ControlModifier);key(&window,Qt::Key_S,Qt::ShiftModifier);CHECK(uiEvents==before);
-    QLineEdit text(&window);text.show();text.setFocus();key(&text,Qt::Key_S);CHECK(text.text()=="s");CHECK(uiEvents==before);
-    QDoubleSpinBox number(&window);number.show();number.setFocus();key(&number,Qt::Key_K);CHECK(uiEvents==before);
-    QComboBox combo(&window);combo.addItems({"Apple","Date"});combo.show();combo.setFocus();key(&combo,Qt::Key_D);CHECK(uiEvents==before);
-    QDialog other(&window);other.show();other.activateWindow();key(&other,Qt::Key_S);CHECK(uiEvents==before);other.hide();
+    QLineEdit text(&window);text.show();text.setFocus();key(&text,Qt::Key_E);CHECK(text.text()=="e");CHECK(uiEvents==before);
+    QDoubleSpinBox number(&window);number.show();number.setFocus();key(&number,Qt::Key_I);CHECK(uiEvents==before);
+    QComboBox combo(&window);combo.addItems({"Apple","Date"});combo.show();combo.setFocus();key(&combo,Qt::Key_O);CHECK(uiEvents==before);
+    QDialog other(&window);other.show();other.activateWindow();key(&other,Qt::Key_E);CHECK(uiEvents==before);other.hide();
     auto* live=window.findChild<LiveSetSession*>();auto* workspace=window.findChild<QComboBox*>("deckWorkspace");CHECK(live&&workspace);
     if(live&&workspace) {
         live->liveEngine()->deck(0).loadTrack(makeTrack("Live A","live-a"));
         live->liveEngine()->deck(1).loadTrack(makeTrack("Live B","live-b"));
         workspace->setCurrentIndex(1);window.activateWindow();window.setFocus();app.processEvents();
-        key(&window,Qt::Key_S);CHECK(live->liveEngine()->deck(0).playing.load());CHECK(!engine.deck(0).playing.load());
-        live->liveEngine()->deck(1).seekSec(7);key(&window,Qt::Key_J);CHECK(std::abs(live->liveEngine()->deck(1).positionSec()-3)<1e-6);
+        key(&window,Qt::Key_E);CHECK(live->liveEngine()->deck(0).playing.load());CHECK(!engine.deck(0).playing.load());
+        live->liveEngine()->deck(1).seekSec(7);key(&window,Qt::Key_U);CHECK(std::abs(live->liveEngine()->deck(1).positionSec()-3)<1e-6);
         CHECK(std::abs(engine.deck(1).positionSec()-7)<1e-6);CHECK(uiEvents==before);
         live->liveEngine()->deck(0).stop();workspace->setCurrentIndex(0);window.setFocus();app.processEvents();
     }
     struct SilentPreview : AudioPreviewSource {void read(float* p,int n) noexcept override {std::fill(p,p+2*n,0.f);}} preview;
-    QString error;CHECK(engine.acquireExclusivePreview(&preview,&error));key(&window,Qt::Key_S);CHECK(!engine.deck(0).playing.load());CHECK(uiEvents==before);engine.releaseExclusivePreview(&preview);
+    QString error;CHECK(engine.acquireExclusivePreview(&preview,&error));key(&window,Qt::Key_E);CHECK(!engine.deck(0).playing.load());CHECK(uiEvents==before);engine.releaseExclusivePreview(&preview);
+}
+
+void library_search_escape_and_click_away_restore_deck_hotkeys_without_clearing_the_filter(QApplication& app)
+{
+    using namespace gvt;
+    ControlBus bus; AudioEngine engine(&bus); TrackLibrary library; TransitionStore store;
+    TransitionRecorder recorder(&bus, &engine); TransitionPlayer player(&bus, &engine); MidiEngine midi(&bus, &engine);
+    MainWindow window(&bus, &engine, &library, &store, &recorder, &player, &midi);
+    auto* live = window.findChild<LiveSetSession*>();
+    auto* workspace = window.findChild<QComboBox*>("deckWorkspace");
+    CHECK(live && workspace); if (!live || !workspace) return;
+    auto track = makeTrack("Search focus", "search-focus");
+    track->hotCues[0] = .25;
+    engine.deck(0).loadTrack(track);
+    live->liveEngine()->deck(0).loadTrack(track);
+    window.show(); window.activateWindow(); app.processEvents();
+    const auto key = [&](int code, const QString& text = {}) {
+        QKeyEvent event(QEvent::KeyPress, code, Qt::NoModifier, text);
+        auto* focus = QApplication::focusWidget();
+        QApplication::sendEvent(focus ? focus : &window, &event);
+    };
+    const auto mouse = [](QWidget* target, bool down) {
+        const auto point = target->rect().center();
+        sendMouse(target, down ? QEvent::MouseButtonPress : QEvent::MouseButtonRelease,
+                  point, target->mapToGlobal(point), Qt::LeftButton,
+                  down ? Qt::LeftButton : Qt::NoButton);
+    };
+    for (int index = 0; index < 2; ++index) {
+        workspace->setCurrentIndex(index); app.processEvents();
+        const auto prefix = index ? QStringLiteral("live_") : QString();
+        auto* search = window.findChild<QLineEdit*>(prefix + "librarySearchField");
+        auto* label = window.findChild<QLabel*>(prefix + "deck0OriginalBpm");
+        auto* pad = window.findChild<QPushButton*>(prefix + "deck0PerformancePad1");
+        auto* bpm = window.findChild<QLineEdit*>(prefix + "deck0BpmEdit");
+        auto* tab = window.findChild<QPushButton*>(prefix + "transitionLibraryTab");
+        auto* surface = window.findChild<DeckWidget*>(index ? "liveDeckWidget0" : "deckWidget0");
+        CHECK(search && label && pad && bpm && tab && surface);
+        if (!search || !label || !pad || !bpm || !tab || !surface) continue;
+        auto& deck = (index ? live->liveEngine() : &engine)->deck(0);
+        // These fixtures load directly on the engine, bypassing MainWindow's
+        // normal trackChanged signal. Do not depend on a 30 Hz timer enabling
+        // the BPM editor before the synthetic mouse click below.
+        surface->trackChanged();
+        surface->setPerformancePadMode(PerformancePadMode::HotCue);
+        search->setText("Search"); search->setFocus(); search->end(false);
+        key(Qt::Key_E, "e"); CHECK(search->text() == "Searche" && !deck.playing.load());
+        key(Qt::Key_Escape); CHECK(!search->hasFocus() && search->text() == "Searche");
+        key(Qt::Key_E); CHECK(deck.playing.load()); key(Qt::Key_E); CHECK(!deck.playing.load());
+
+        search->setFocus(); mouse(label, true); mouse(label, false);
+        CHECK(!search->hasFocus() && search->text() == "Searche");
+        key(Qt::Key_E); CHECK(deck.playing.load()); key(Qt::Key_E);
+        // The original click must still trigger a NoFocus performance pad.
+        search->setFocus(); mouse(pad, true);
+        CHECK(!search->hasFocus() && deck.previewActive());
+        mouse(pad, false); CHECK(!deck.previewActive() && !deck.playing.load());
+        CHECK(search->text() == "Searche");
+
+        // Clicking inside search (or its embedded clear button) keeps typing.
+        search->setFocus(); mouse(search, true); mouse(search, false);
+        CHECK(search->hasFocus());
+        auto* clear = search->findChild<QToolButton*>(); CHECK(clear);
+        if (clear) {
+            mouse(clear, true); mouse(clear, false);
+            CHECK(search->hasFocus() && search->text().isEmpty());
+        }
+        search->setText("Kept filter");
+        mouse(tab, true); mouse(tab, false);
+        CHECK(tab->isChecked() && !search->hasFocus() && search->text() == "Kept filter");
+        search->setFocus(); key(Qt::Key_Escape);
+        CHECK(!search->hasFocus() && search->text() == "Kept filter");
+        key(Qt::Key_E); CHECK(deck.playing.load()); key(Qt::Key_E);
+
+        // Other editors still receive focus normally and keep hotkeys blocked.
+        search->setFocus(); mouse(bpm, true); mouse(bpm, false);
+        CHECK(bpm->hasFocus()); key(Qt::Key_E, "e"); CHECK(!deck.playing.load());
+        key(Qt::Key_Escape); CHECK(bpm->hasFocus());
+        bpm->setText("120"); window.setFocus();
+    }
+}
+
+void keyboard_cue_pads_hold_latch_record_and_release_in_the_original_workspace(QApplication& app)
+{
+    using namespace gvt;
+    ControlBus bus; AudioEngine engine(&bus); TrackLibrary library; TransitionStore store;
+    TransitionRecorder recorder(&bus, &engine); TransitionPlayer player(&bus, &engine); MidiEngine midi(&bus, &engine);
+    MainWindow window(&bus, &engine, &library, &store, &recorder, &player, &midi);
+    const std::array tracks{makeTrack("Key cues A", "keyboard-cues-a"), makeTrack("Key cues B", "keyboard-cues-b")};
+    const std::array<QString, 2> keys{"ASDFZXCV", "JKL;M,./"};
+    std::array<DeckWidget*, 2> surfaces{window.findChild<DeckWidget*>("deckWidget0"), window.findChild<DeckWidget*>("deckWidget1")};
+    for (int deck = 0; deck < 2; ++deck) {
+        for (int pad = 0; pad < 8; ++pad) tracks[deck]->hotCues[pad] = .25 + pad;
+        engine.deck(deck).loadTrack(tracks[deck]); engine.deck(deck).quantizeHotCues.store(false);
+        CHECK(surfaces[deck]); if (!surfaces[deck]) return;
+        surfaces[deck]->setPerformancePadMode(PerformancePadMode::HotCue);
+        const auto buttons = surfaces[deck]->findChildren<QPushButton*>();
+        for (bool back : {true, false}) {
+            const auto key = deck == 0 ? (back ? "W" : "R") : (back ? "U" : "O");
+            CHECK(std::any_of(buttons.begin(), buttons.end(), [&](const auto* button) {
+                return button->toolTip().contains(back ? "Beat jump -8 beats" : "Beat jump 8 beats") &&
+                    button->toolTip().endsWith(QString(": ") + key);
+            }));
+        }
+    }
+    window.show(); window.activateWindow(); window.setFocus(); app.processEvents();
+    auto send = [&](int key, bool down = true, bool repeat = false, Qt::KeyboardModifiers modifiers = Qt::NoModifier, QWidget* recipient = nullptr) {
+        QKeyEvent event(down ? QEvent::KeyPress : QEvent::KeyRelease, key, modifiers, QString(QChar(key).toLower()), repeat);
+        QApplication::sendEvent(recipient ? recipient : &window, &event);
+    };
+    std::vector<ControlEvent> actions;
+    QObject::connect(&bus, &ControlBus::eventDispatched, &window, [&](const ControlEvent& event, Origin origin) {
+        if (origin == Origin::Ui) actions.push_back(event);
+    });
+    for (int deck = 0; deck < 2; ++deck) for (int pad = 0; pad < 8; ++pad) {
+        actions.clear(); const int key = keys[deck][pad].unicode();
+        send(key);
+        CHECK(engine.deck(deck).previewActive() && engine.deck(deck).playing.load());
+        CHECK(std::abs(engine.deck(deck).positionSec() - tracks[deck]->hotCues[pad]) < 1e-6);
+        CHECK(!engine.deck(1 - deck).playing.load());
+        const auto count = actions.size();
+        send(key, true, true); send(key, false, true);
+        CHECK(actions.size() == count && engine.deck(deck).previewActive());
+        send(key, false, false, Qt::AltModifier); // modifier changes cannot strand a hold
+        CHECK(!engine.deck(deck).playing.load() && !engine.deck(deck).previewActive());
+        CHECK(actions.back().id == static_cast<ControlId>(int(ControlId::HotCue1) + pad) && actions.back().value == 0);
+        auto* button = surfaces[deck]->findChild<QPushButton*>(QString("deck%1PerformancePad%2").arg(deck).arg(pad + 1));
+        CHECK(button && button->toolTip().contains(QString("Keyboard: %1").arg(QChar(key))));
+    }
+    // Hold both decks, then latch each with its own new PLAY key. The emitted
+    // gestures also remain transition-recordable, just like the mouse pads.
+    recorder.start(0);
+    send(Qt::Key_A); send(Qt::Key_J);
+    CHECK(engine.deck(0).previewActive() && engine.deck(1).previewActive());
+    send(Qt::Key_E); send(Qt::Key_I);
+    CHECK(!engine.deck(0).previewActive() && !engine.deck(1).previewActive());
+    send(Qt::Key_A, false); send(Qt::Key_J, false);
+    CHECK(engine.deck(0).playing.load() && engine.deck(1).playing.load());
+    const auto recorded = recorder.finish();
+    CHECK(std::any_of(recorded.events.begin(), recorded.events.end(), [](const auto& event) {
+        return event.gestureControl == ControlId::PerformancePad1 && event.value == 1;
+    }));
+    CHECK(std::count_if(recorded.events.begin(), recorded.events.end(), [](const auto& event) { return event.control == ControlId::Play; }) == 2);
+    send(Qt::Key_E); send(Qt::Key_I);
+    CHECK(!engine.deck(0).playing.load() && !engine.deck(1).playing.load());
+
+    // A shifted punctuation key-up can have a different logical key code.
+    QKeyEvent punctuationDown(QEvent::KeyPress, Qt::Key_Slash, Qt::NoModifier, 44, 44, 0, "/");
+    QKeyEvent punctuationUp(QEvent::KeyRelease, Qt::Key_Question, Qt::ShiftModifier, 44, 44, 0, "?");
+    QApplication::sendEvent(&window, &punctuationDown); CHECK(engine.deck(1).previewActive());
+    QApplication::sendEvent(&window, &punctuationUp); CHECK(!engine.deck(1).previewActive());
+
+    // Selected temporary CUSTOM cues use their own slots, never permanent cues.
+    std::array<double, 8> starts, ends; starts.fill(-1); ends.fill(-1); starts[0] = 9.25;
+    surfaces[0]->setTemporaryTransitionCues(starts, ends, {"Temporary"}, {});
+    surfaces[0]->setPerformancePadMode(PerformancePadMode::Sampler);
+    send(Qt::Key_A); CHECK(std::abs(engine.deck(0).positionSec() - 9.25) < 1e-6);
+    send(Qt::Key_A, false); CHECK(actions.back().id == ControlId::TransitionCue1);
+    CHECK(tracks[0]->hotCues[0] == .25);
+    surfaces[0]->setPerformancePadMode(PerformancePadMode::HotCue);
+
+    // Typing, dialogs and editor windows must not start pads or erase cues.
+    QLineEdit search(&window); search.show(); search.setFocus(); app.processEvents();
+    auto count = actions.size(); send(Qt::Key_C, true, false, Qt::NoModifier, &search);
+    CHECK(search.text() == "c" && actions.size() == count);
+    window.setFocus(); send(Qt::Key_A, true, false, Qt::MetaModifier);
+    send(Qt::Key_S, true, false, Qt::ControlModifier); CHECK(actions.size() == count);
+    QDialog dialog(&window); dialog.show(); dialog.activateWindow(); app.processEvents();
+    send(Qt::Key_C, true, false, Qt::NoModifier, &dialog); CHECK(actions.size() == count);
+    dialog.hide(); window.activateWindow(); window.setFocus(); app.processEvents();
+
+    send(Qt::Key_A); CHECK(engine.deck(0).previewActive());
+    search.setFocus(); app.processEvents(); CHECK(!engine.deck(0).previewActive());
+    count = actions.size(); send(Qt::Key_A, false, false, Qt::NoModifier, &search); CHECK(actions.size() == count);
+    window.setFocus(); send(Qt::Key_A);
+    QEvent deactivate(QEvent::WindowDeactivate); QApplication::sendEvent(&window, &deactivate);
+    CHECK(!engine.deck(0).previewActive()); send(Qt::Key_A, false);
+
+    // A bank change releases the key's hold; its late key-up must not release
+    // a subsequent pad press by another input device.
+    send(Qt::Key_A); surfaces[0]->setPerformancePadMode(PerformancePadMode::PadFx1);
+    surfaces[0]->triggerPerformancePad(PerformancePadMode::PadFx1, 0, true);
+    CHECK(engine.deck(0).fxOn.load()); send(Qt::Key_A, false); CHECK(engine.deck(0).fxOn.load());
+    surfaces[0]->triggerPerformancePad(PerformancePadMode::PadFx1, 0, false);
+    surfaces[0]->setPerformancePadMode(PerformancePadMode::HotCue);
+    surfaces[0]->triggerPerformancePad(PerformancePadMode::HotCue, 0, true);
+    count = actions.size(); send(Qt::Key_A); send(Qt::Key_A, false);
+    CHECK(actions.size() == count && engine.deck(0).previewActive());
+    surfaces[0]->triggerPerformancePad(PerformancePadMode::HotCue, 0, false);
+
+    send(Qt::Key_A);
+    auto replacement = makeTrack("Replaced key source", "replaced-key-source"); replacement->hotCues[0] = 2;
+    engine.deck(0).loadTrack(replacement); surfaces[0]->trackChanged();
+    surfaces[0]->triggerPerformancePad(PerformancePadMode::HotCue, 0, true);
+    send(Qt::Key_A, false); CHECK(engine.deck(0).previewActive());
+    surfaces[0]->triggerPerformancePad(PerformancePadMode::HotCue, 0, false);
+    engine.deck(0).loadTrack(tracks[0]); surfaces[0]->trackChanged();
+
+    auto* live = window.findChild<LiveSetSession*>(); auto* workspace = window.findChild<QComboBox*>("deckWorkspace");
+    CHECK(live && workspace);
+    if (live && workspace) {
+        auto track = makeTrack("Live key cue", "live-key-cue"); track->hotCues[7] = 3.25;
+        live->liveEngine()->deck(1).loadTrack(track); live->liveEngine()->deck(1).quantizeHotCues.store(false);
+        auto* liveSurface = window.findChild<DeckWidget*>("liveDeckWidget1"); CHECK(liveSurface);
+        if (liveSurface) liveSurface->setPerformancePadMode(PerformancePadMode::HotCue);
+        send(Qt::Key_A); workspace->setCurrentIndex(1);
+        CHECK(!engine.deck(0).previewActive()); send(Qt::Key_A, false);
+        window.setFocus(); count = actions.size(); send(Qt::Key_Slash);
+        CHECK(live->liveEngine()->deck(1).previewActive());
+        CHECK(std::abs(live->liveEngine()->deck(1).positionSec() - 3.25) < 1e-6);
+        CHECK(actions.size() == count);
+        workspace->setCurrentIndex(0); CHECK(!live->liveEngine()->deck(1).previewActive());
+        window.setFocus(); send(Qt::Key_Slash, false); CHECK(!engine.deck(1).playing.load());
+    }
+    for (int deck = 0; deck < 2; ++deck) for (int pad = 0; pad < 8; ++pad)
+        CHECK(tracks[deck]->hotCues[pad] == .25 + pad);
+    struct SilentPreview : AudioPreviewSource { void read(float* p, int n) noexcept override { std::fill(p, p + n * 2, 0.f); } } preview;
+    QString error; CHECK(engine.acquireExclusivePreview(&preview, &error)); count = actions.size();
+    send(Qt::Key_A); send(Qt::Key_A, false); CHECK(actions.size() == count);
+    engine.releaseExclusivePreview(&preview);
+}
+
+void shift_pad_keys_remove_only_the_visible_song_hot_cue_without_playing(QApplication& app)
+{
+    using namespace gvt;
+    ControlBus bus; AudioEngine engine(&bus); TrackLibrary library; TransitionStore store;
+    TransitionRecorder recorder(&bus, &engine); TransitionPlayer player(&bus, &engine); MidiEngine midi(&bus, &engine);
+    MainWindow window(&bus, &engine, &library, &store, &recorder, &player, &midi);
+    auto* live = window.findChild<LiveSetSession*>();
+    auto* workspace = window.findChild<QComboBox*>("deckWorkspace");
+    CHECK(live && workspace); if (!live || !workspace) return;
+    const std::array<QString, 2> shiftedKeys{"ASDFZXCV", "JKL:M<>?"};
+    std::array<std::array<TrackDataPtr, 2>, 2> tracks;
+    int actions = 0;
+    for (int space = 0; space < 2; ++space) {
+        auto* target = space ? live->liveEngine() : &engine;
+        QObject::connect(space ? live->liveBus() : &bus, &ControlBus::eventDispatched, &window,
+            [&](const ControlEvent&, Origin origin) { if (origin == Origin::Ui) ++actions; });
+        for (int deck = 0; deck < 2; ++deck) {
+            tracks[space][deck] = makeTrack("Shift cue", QString("shift-cue-%1-%2").arg(space).arg(deck));
+            for (int pad = 0; pad < 8; ++pad) tracks[space][deck]->hotCues[pad] = .25 + pad;
+            target->deck(deck).loadTrack(tracks[space][deck]);
+            target->deck(deck).quantizeHotCues.store(false);
+            target->deck(deck).seekSec(6);
+        }
+    }
+    window.show(); window.activateWindow(); window.setFocus(); app.processEvents();
+    const auto key = [&](int code, bool down = true, Qt::KeyboardModifiers modifiers = Qt::ShiftModifier, bool repeat = false) {
+        QKeyEvent event(down ? QEvent::KeyPress : QEvent::KeyRelease, code, modifiers, QString(QChar(code)), repeat);
+        auto* focus = QApplication::focusWidget();
+        auto* active = QApplication::activeWindow();
+        QApplication::sendEvent(focus ? focus : (active ? active : &window), &event);
+    };
+    for (int space = 0; space < 2; ++space) {
+        workspace->setCurrentIndex(space); window.setFocus(); app.processEvents();
+        auto* target = space ? live->liveEngine() : &engine;
+        for (int deck = 0; deck < 2; ++deck) {
+            auto* surface = window.findChild<DeckWidget*>(QString(space ? "liveDeckWidget%1" : "deckWidget%1").arg(deck));
+            CHECK(surface); if (!surface) continue;
+            surface->setPerformancePadMode(PerformancePadMode::HotCue);
+            int removals = 0;
+            const auto connection = QObject::connect(surface, &DeckWidget::hotCueRemovalRequested, &window,
+                [&](int, int) { ++removals; });
+            for (int pad = 0; pad < 8; ++pad) {
+                const auto untouchedDeck = tracks[space][1 - deck]->hotCues;
+                const auto hiddenDeck = tracks[1 - space][deck]->hotCues;
+                const auto beforeActions = actions;
+                key(shiftedKeys[deck][pad].unicode());
+                CHECK(tracks[space][deck]->hotCues[pad] == -1 && removals == pad + 1);
+                CHECK(tracks[space][1 - deck]->hotCues == untouchedDeck);
+                CHECK(tracks[1 - space][deck]->hotCues == hiddenDeck);
+                CHECK(actions == beforeActions && !target->deck(deck).playing.load());
+                CHECK(std::abs(target->deck(deck).positionSec() - 6) < 1e-6);
+                key(shiftedKeys[deck][pad].unicode(), true, Qt::ShiftModifier, true);
+                key(shiftedKeys[deck][pad].unicode(), false);
+                CHECK(removals == pad + 1 && surface->performancePadPressedMask() == 0);
+            }
+            QObject::disconnect(connection);
+        }
+    }
+    workspace->setCurrentIndex(0); window.setFocus(); app.processEvents();
+    auto* surface = window.findChild<DeckWidget*>("deckWidget0"); CHECK(surface); if (!surface) return;
+    tracks[0][0]->hotCues[0] = .25;
+    const auto beforeActions = actions;
+    // Letters typed with Shift (and other shortcut modifiers) are not cue edits.
+    auto* search = window.findChild<QLineEdit*>("librarySearchField"); CHECK(search);
+    if (search) {
+        search->setText({}); search->setFocus(); key(Qt::Key_A);
+        CHECK(search->text() == "A" && tracks[0][0]->hotCues[0] == .25);
+    }
+    window.setFocus();
+    key(Qt::Key_A, true, Qt::ShiftModifier | Qt::ControlModifier);
+    key(Qt::Key_A, true, Qt::ShiftModifier | Qt::MetaModifier);
+    key(Qt::Key_E); // Shift does not play or jump either deck.
+    key(Qt::Key_I);
+    CHECK(actions == beforeActions && tracks[0][0]->hotCues[0] == .25);
+    QDialog dialog(&window); dialog.show(); dialog.activateWindow(); app.processEvents();
+    key(Qt::Key_A); CHECK(tracks[0][0]->hotCues[0] == .25);
+    dialog.hide(); window.activateWindow(); window.setFocus(); app.processEvents();
+
+    // No fallback to clearing a hidden HOT CUE when CUSTOM/FX is selected.
+    std::array<double, 8> starts, ends; starts.fill(-1); ends.fill(-1); starts[0] = 4.25;
+    surface->setTemporaryTransitionCues(starts, ends, {"Protected"}, {});
+    for (const auto mode : {PerformancePadMode::Sampler, PerformancePadMode::PadFx1}) {
+        surface->setPerformancePadMode(mode); key(Qt::Key_A);
+        CHECK(tracks[0][0]->hotCues[0] == .25 && surface->performancePadPressedMask() == 0);
+        CHECK(actions == beforeActions && !engine.deck(0).playing.load());
+    }
+    surface->setPerformancePadMode(PerformancePadMode::Sampler);
+    key(Qt::Key_A, true, Qt::NoModifier);
+    CHECK(engine.deck(0).previewActive() && std::abs(engine.deck(0).positionSec() - 4.25) < 1e-6);
+    key(Qt::Key_A, false, Qt::NoModifier);
+    surface->setPerformancePadMode(PerformancePadMode::HotCue);
+    // Holding a cue, then adding Shift, must not erase it or strand preview.
+    key(Qt::Key_A, true, Qt::NoModifier); key(Qt::Key_A);
+    CHECK(tracks[0][0]->hotCues[0] == .25 && engine.deck(0).previewActive());
+    key(Qt::Key_A, false); CHECK(!engine.deck(0).previewActive());
+    struct SilentPreview : AudioPreviewSource { void read(float* p, int n) noexcept override { std::fill(p, p + n * 2, 0.f); } } preview;
+    QString error; CHECK(engine.acquireExclusivePreview(&preview, &error));
+    key(Qt::Key_A); CHECK(tracks[0][0]->hotCues[0] == .25);
+    engine.releaseExclusivePreview(&preview);
 }
 
 int main(int argc, char** argv)
@@ -2469,6 +2790,9 @@ int main(int argc, char** argv)
 
     checkBeatSyncButtons(app);
     deck_keyboard_shortcuts_follow_the_visible_workspace_without_stealing_typing(app);
+    library_search_escape_and_click_away_restore_deck_hotkeys_without_clearing_the_filter(app);
+    keyboard_cue_pads_hold_latch_record_and_release_in_the_original_workspace(app);
+    shift_pad_keys_remove_only_the_visible_song_hot_cue_without_playing(app);
     typed_bpm_controls_playback_without_rewriting_grids(app);
     checkCustomBankSwitching(app);
     jog_scroll_preserves_transport_and_supports_trackpads();
@@ -2599,6 +2923,18 @@ int main(int argc, char** argv)
         auto* workspace=window.findChild<QComboBox*>("deckWorkspace");
         auto* live=window.findChild<gvt::LiveSetSession*>();
         CHECK(workspace && live);
+        auto* plannerButton=window.findChild<QPushButton*>("setPlannerButton");
+        CHECK(plannerButton);
+        CHECK(window.findChild<QPushButton*>("live_setPlannerButton"));
+        if(plannerButton){
+            const auto position=engine.deck(0).positionSec();
+            plannerButton->click();app.processEvents();
+            auto* planner=window.findChild<gvt::SetPlannerWindow*>();
+            CHECK(planner && planner->isVisible());
+            CHECK(engine.deck(0).positionSec()==position);
+            CHECK(!live->running());
+            if(planner)planner->close();
+        }
         if(workspace && live) {
             const auto prepPosition=engine.deck(0).positionSec();
             bus.dispatch({0,gvt::ControlId::Fader,.71},gvt::Origin::Ui);
@@ -2676,6 +3012,10 @@ int main(int argc, char** argv)
             QStringLiteral("getHardwareState"));
         auto* freezeHardware = window.findChild<QCheckBox*>(
             QStringLiteral("freezeHardwareInput"));
+        auto* liveHardwareStatus=window.findChild<QLabel*>("liveHardwareSyncStatus");
+        auto* liveShowHardware=window.findChild<QCheckBox*>("liveShowHardwareState");
+        auto* liveFreezeHardware=window.findChild<QCheckBox*>("liveFreezeHardwareInput");
+        auto* liveGetHardware=window.findChild<QPushButton*>("liveGetHardwareState");
         auto* tutorView = window.findChild<QPushButton*>(
             QStringLiteral("transitionTutorView"));
         window.resize(1200, 720);
@@ -2691,13 +3031,17 @@ int main(int argc, char** argv)
         CHECK(hardwareStatus && hardwareStatus->text() ==
                                     QStringLiteral("HW UNKNOWN"));
         CHECK(showHardware != nullptr);
-        CHECK(showHardware && !showHardware->isChecked());
+        CHECK(showHardware && showHardware->isChecked());
         CHECK(showHardware && !showHardware->isEnabled());
         CHECK(getHardwareState != nullptr);
         CHECK(getHardwareState && !getHardwareState->isEnabled());
         CHECK(freezeHardware != nullptr);
         CHECK(freezeHardware && !freezeHardware->isChecked());
         CHECK(freezeHardware && !freezeHardware->isEnabled());
+        CHECK(liveHardwareStatus&&liveHardwareStatus->text()==hardwareStatus->text());
+        CHECK(liveShowHardware&&liveShowHardware->isChecked()&&!liveShowHardware->isEnabled());
+        CHECK(liveFreezeHardware&&!liveFreezeHardware->isChecked()&&!liveFreezeHardware->isEnabled());
+        CHECK(liveGetHardware&&!liveGetHardware->isEnabled());
         CHECK(tutorView != nullptr);
 
         CHECK(QMetaObject::invokeMethod(
@@ -2707,6 +3051,16 @@ int main(int argc, char** argv)
         CHECK(showHardware && showHardware->isEnabled());
         CHECK(getHardwareState && getHardwareState->isEnabled());
         CHECK(freezeHardware && freezeHardware->isEnabled());
+        CHECK(liveShowHardware&&liveShowHardware->isEnabled());CHECK(liveGetHardware&&liveGetHardware->isEnabled());
+        CHECK(liveFreezeHardware&&liveFreezeHardware->isEnabled());
+        auto* hardwareWorkspace=window.findChild<QComboBox*>("deckWorkspace");CHECK(hardwareWorkspace);
+        if(hardwareWorkspace)hardwareWorkspace->setCurrentIndex(1);app.processEvents();
+        CHECK(liveShowHardware&&liveShowHardware->isVisible());CHECK(showHardware&&!showHardware->isVisible());
+        if(liveShowHardware)liveShowHardware->click();CHECK(showHardware&&!showHardware->isChecked());
+        if(liveShowHardware)liveShowHardware->click();CHECK(showHardware&&showHardware->isChecked());
+        if(liveFreezeHardware)liveFreezeHardware->click();CHECK(midi.hardwareInputFrozen());CHECK(freezeHardware&&freezeHardware->isChecked());
+        if(liveFreezeHardware)liveFreezeHardware->click();CHECK(!midi.hardwareInputFrozen());CHECK(freezeHardware&&!freezeHardware->isChecked());
+        if(hardwareWorkspace)hardwareWorkspace->setCurrentIndex(0);app.processEvents();
 
         // Manual freeze is session state, survives the no-controller state,
         // and prevents opening Tutor until explicitly cleared. While Tutor
@@ -2733,6 +3087,7 @@ int main(int argc, char** argv)
         if (tutorView) tutorView->click();
         CHECK(tutorView && tutorView->isChecked());
         CHECK(freezeHardware && !freezeHardware->isEnabled());
+        CHECK(liveFreezeHardware&&!liveFreezeHardware->isEnabled());
         auto* tutorialSurface =
             window.findChild<gvt::Flx4TutorialWidget*>();
         CHECK(tutorialSurface != nullptr);
@@ -2765,6 +3120,7 @@ int main(int argc, char** argv)
         CHECK(showHardware && !showHardware->isEnabled());
         CHECK(getHardwareState && !getHardwareState->isEnabled());
         CHECK(freezeHardware && !freezeHardware->isEnabled());
+        CHECK(liveShowHardware&&!liveShowHardware->isEnabled());CHECK(liveGetHardware&&!liveGetHardware->isEnabled());
         CHECK(crateTree && crateTree->topLevelItemCount() >= 2);
         CHECK(crateTree &&
               crateTree->topLevelItem(1)->text(0).startsWith(
